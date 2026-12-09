@@ -981,7 +981,7 @@ mod tests {
         }
     }
 
-    #[reth_concurrency::test]
+    #[test]
     fn a_paused_rebuild_resumes_from_the_checkpoint_it_saved() {
         let db = TestStageDB::default();
         seed_accounts(&db);
@@ -999,7 +999,7 @@ mod tests {
         assert!(rebuild(&db) > RESUMED);
     }
 
-    #[reth_concurrency::test]
+    #[test]
     fn a_paused_rebuild_toward_another_block_at_the_same_height_rebuilds() {
         let mut rng = generators::rng();
         let db = TestStageDB::default();
@@ -1025,7 +1025,7 @@ mod tests {
         assert_eq!(rebuild(&db), accounts.len() as u64);
     }
 
-    #[reth_concurrency::test]
+    #[test]
     fn a_checkpoint_not_saved_toward_its_target_rebuilds() {
         let db = TestStageDB::default();
         let accounts = seed_accounts(&db);
