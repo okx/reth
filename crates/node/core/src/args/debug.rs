@@ -1,4 +1,4 @@
-//! clap [Args](clap::Args) for debugging purposes
+//! clap [`Args`] for debugging purposes.
 
 use alloy_primitives::B256;
 use clap::{
@@ -57,6 +57,13 @@ pub struct DebugArgs {
     /// If provided, the engine will skip `n` consecutive new payloads.
     #[arg(long = "debug.skip-new-payload", help_heading = "Debug")]
     pub skip_new_payload: Option<usize>,
+
+    /// Skip trie state-root computation during engine validation.
+    ///
+    /// This trusts the block header's state root and is intended for experiments that measure
+    /// execution without trie state-root work.
+    #[arg(long = "debug.skip-state-root", help_heading = "Debug", hide = true)]
+    pub skip_state_root: bool,
 
     /// If set, bypasses genesis hash validation during init.
     /// Intended for tools that direct-write the database (e.g. snapshot
@@ -117,6 +124,11 @@ pub struct DebugArgs {
     /// the backfill, but did not yet receive any new blocks.
     #[arg(long = "debug.startup-sync-state-idle", help_heading = "Debug")]
     pub startup_sync_state_idle: bool,
+
+    /// Load the KZG trusted setup when it is first needed instead of in the background on
+    /// startup.
+    #[arg(long = "debug.lazy-kzg-settings", help_heading = "Debug", hide = true)]
+    pub lazy_kzg_settings: bool,
 }
 
 impl Default for DebugArgs {
@@ -129,6 +141,7 @@ impl Default for DebugArgs {
             rpc_consensus_url: None,
             skip_fcu: None,
             skip_new_payload: None,
+            skip_state_root: false,
             skip_genesis_validation: false,
             reorg_frequency: None,
             reorg_depth: None,
@@ -137,6 +150,7 @@ impl Default for DebugArgs {
             healthy_node_rpc_url: None,
             ethstats: None,
             startup_sync_state_idle: false,
+            lazy_kzg_settings: false,
         }
     }
 }
@@ -365,6 +379,13 @@ mod tests {
         let default_args = DebugArgs::default();
         let args = CommandParser::<DebugArgs>::parse_from(["reth"]).args;
         assert_eq!(args, default_args);
+    }
+
+    #[test]
+    fn test_parse_skip_state_root() {
+        let expected_args = DebugArgs { skip_state_root: true, ..Default::default() };
+        let args = CommandParser::<DebugArgs>::parse_from(["reth", "--debug.skip-state-root"]).args;
+        assert_eq!(args, expected_args);
     }
 
     #[test]

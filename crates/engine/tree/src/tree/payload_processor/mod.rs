@@ -2,84 +2,54 @@
 
 use super::precompile_cache::PrecompileCacheMap;
 use crate::tree::{
-    payload_processor::prewarm::{PrewarmCacheTask, PrewarmContext, PrewarmMode, PrewarmTaskEvent},
-    sparse_trie::SparseTrieCacheTask,
-    CacheWaitDurations, CachedStateCacheMetrics, CachedStateMetrics, CachedStateMetricsSource,
-    ExecutionCache, PayloadExecutionCache, SavedCache, StateProviderBuilder, TreeConfig,
-    WaitForCaches,
+    payload_processor::{
+        prewarm::{PrewarmCacheTask, PrewarmContext, PrewarmMode, PrewarmTaskEvent},
+        reuse::{cfg_reuses_prewarm_results, PrewarmResults},
+    },
+    CachedStateCacheMetrics, CachedStateMetrics, CachedStateMetricsSource, ExecutionCache,
+    ExecutionEnv, PayloadExecutionCache, SavedCache, TreeConfig,
 };
-use alloy_eip7928::bal::DecodedBal;
-use alloy_eips::{eip1898::BlockWithParent, eip4895::Withdrawal};
+use alloy_eips::eip1898::BlockWithParent;
 use alloy_primitives::B256;
 use crossbeam_channel::{Receiver as CrossbeamReceiver, Sender as CrossbeamSender};
-use multiproof::*;
-use parking_lot::Mutex;
 use prewarm::PrewarmMetrics;
 use rayon::prelude::*;
 use reth_evm::{
     block::ExecutableTxParts,
     execute::{ExecutableTxFor, WithTxEnv},
-    ConfigureEvm, ConvertTx, EvmEnvFor, ExecutableTxIterator, ExecutableTxTuple, OnStateHook,
-    SpecFor, TxEnvFor,
+    ConfigureEvm, ConvertTx, ExecutableTxIterator, ExecutableTxTuple, HaltReasonFor, SpecFor,
+    TxEnvFor,
 };
 use reth_primitives_traits::{FastInstant as Instant, NodePrimitives};
 use reth_provider::{
-    BlockExecutionOutput, BlockReader, DatabaseProviderROFactory, StateProviderFactory, StateReader,
+    BlockExecutionOutput, BlockNumReader, ChangeSetReader, DatabaseProviderFactory, HistoryReader,
+    PruneCheckpointReader, StageCheckpointReader, StorageChangeSetReader, StorageSettingsCache,
 };
 use reth_revm::db::BundleState;
-use reth_tasks::{utils::increase_thread_priority, ForEachOrdered, Runtime};
-use reth_trie::{
-    hashed_cursor::HashedCursorFactory, trie_cursor::TrieCursorFactory, HashedPostState,
-};
-use reth_trie_parallel::{
-    proof_task::{ProofTaskCtx, ProofWorkerHandle},
-    root::ParallelStateRootError,
-};
-use reth_trie_sparse::{
-    ArenaParallelSparseTrie, ConfigurableSparseTrie, RevealableSparseTrie, SparseStateTrie,
+use reth_storage_overlay::OverlayStateProviderFactory;
+use reth_tasks::Runtime;
+pub use reth_trie_parallel::{
+    error::StateRootTaskError,
+    state_root_task::{
+        evm_state_to_hashed_post_state, PayloadStateRootHandle, StateAccessHint,
+        StateRootComputeOutcome, StateRootHandle, StateRootHintStream, StateRootMessage,
+        StateRootTaskCancelGuard, StateRootUpdateHook, StateRootUpdateStream,
+    },
 };
 use std::{
     ops::Not,
     sync::{
         atomic::{AtomicBool, AtomicUsize},
-        mpsc::{self, channel},
-        Arc, OnceLock,
+        mpsc, Arc, OnceLock,
     },
 };
-use tracing::{debug, debug_span, instrument, trace, warn, Span};
+use tracing::{debug, debug_span, instrument, trace, trace_span, warn, Span};
 
 pub mod bal;
-pub(crate) mod bal_prewarm_pool;
-pub mod multiproof;
-mod preserved_sparse_trie;
+pub mod bal_prewarm_pool;
 pub mod prewarm;
 pub mod receipt_root_task;
-pub mod sparse_trie;
-
-use preserved_sparse_trie::{PreservedSparseTrie, SharedPreservedSparseTrie};
-
-/// Default node capacity for shrinking the sparse trie. This is used to limit the number of trie
-/// nodes in allocated sparse tries.
-///
-/// Node maps have a key of `Nibbles` and value of `SparseNode`.
-/// The `size_of::<Nibbles>` is 40, and `size_of::<SparseNode>` is 80.
-///
-/// If we have 1 million entries of 120 bytes each, this conservative estimate comes out at around
-/// 120MB.
-pub const SPARSE_TRIE_MAX_NODES_SHRINK_CAPACITY: usize = 1_000_000;
-
-/// Default value capacity for shrinking the sparse trie. This is used to limit the number of values
-/// in allocated sparse tries.
-///
-/// There are storage and account values, the largest of the two being account values, which are
-/// essentially `TrieAccount`s.
-///
-/// Account value maps have a key of `Nibbles` and value of `TrieAccount`.
-/// The `size_of::<Nibbles>` is 40, and `size_of::<TrieAccount>` is 104.
-///
-/// If we have 1 million entries of 144 bytes each, this conservative estimate comes out at around
-/// 144MB.
-pub const SPARSE_TRIE_MAX_VALUES_SHRINK_CAPACITY: usize = 1_000_000;
+pub(crate) mod reuse;
 
 /// Blocks with fewer transactions than this skip prewarming, since the fixed overhead of spawning
 /// prewarm workers exceeds the execution time saved.
@@ -88,10 +58,11 @@ pub const SMALL_BLOCK_TX_THRESHOLD: usize = 5;
 /// Type alias for [`PayloadHandle`] returned by payload processor spawn methods.
 type IteratorTx<Evm, I> = RecoveredTx<TxEnvFor<Evm>, <I as ExecutableTxIterator<Evm>>::Recovered>;
 
-type IteratorPayloadHandle<Evm, I, N> = PayloadHandle<
+type IteratorPayloadHandle<Evm, I> = PayloadHandle<
     IteratorTx<Evm, I>,
     <I as ExecutableTxTuple>::Error,
-    <N as NodePrimitives>::Receipt,
+    <<Evm as ConfigureEvm>::Primitives as NodePrimitives>::Receipt,
+    HaltReasonFor<Evm>,
 >;
 
 type IteratorPrewarmTxReceiver<Evm, I> =
@@ -113,213 +84,12 @@ type ExecuteTxReceiver<TxEnv, Recovered, Err> =
 type ExecuteTxSender<TxEnv, Recovered, Err> = IndexedTxSender<RecoveredTx<TxEnv, Recovered>, Err>;
 
 /// Entrypoint for executing the payload.
+///
+/// Cloning is cheap and clones share the execution cache, precompile cache and BAL prewarm pool,
+/// so a clone can be handed to external components (e.g. flashblocks) that spawn payload tasks
+/// against the same caches as the engine.
 #[derive(Debug, Clone)]
 pub struct PayloadProcessor<Evm>
-where
-    Evm: ConfigureEvm,
-{
-    inner: Arc<Mutex<PayloadProcessorInner<Evm>>>,
-    executor: Runtime,
-}
-
-impl<N, Evm> PayloadProcessor<Evm>
-where
-    N: NodePrimitives,
-    Evm: ConfigureEvm<Primitives = N> + 'static,
-{
-    /// Returns a reference to the workload executor driving payload tasks.
-    pub const fn executor(&self) -> &Runtime {
-        &self.executor
-    }
-
-    /// Creates a new payload processor.
-    pub fn new(
-        executor: Runtime,
-        evm_config: Evm,
-        config: &TreeConfig,
-        precompile_cache_map: PrecompileCacheMap<SpecFor<Evm>>,
-    ) -> Self {
-        Self {
-            inner: Arc::new(Mutex::new(PayloadProcessorInner::new(
-                executor.clone(),
-                evm_config,
-                config,
-                precompile_cache_map,
-            ))),
-            executor,
-        }
-    }
-
-    /// Spawns all background tasks and returns a handle connected to the tasks.
-    ///
-    /// - Transaction prewarming task
-    /// - State root task
-    /// - Sparse trie task
-    ///
-    /// # Transaction prewarming task
-    ///
-    /// Responsible for feeding state updates to the sparse trie task.
-    ///
-    /// This task runs until:
-    ///  - externally cancelled (e.g. sequential block execution is complete)
-    ///
-    /// ## Multi proof task
-    ///
-    /// Responsible for preparing sparse trie messages for the sparse trie task.
-    /// A state update (e.g. tx output) is converted into a multiproof calculation that returns an
-    /// output back to this task.
-    ///
-    /// Receives updates from sequential execution.
-    /// This task runs until it receives a shutdown signal, which should be after the block
-    /// was fully executed.
-    ///
-    /// ## Sparse trie task
-    ///
-    /// Responsible for calculating the state root based on the received [`SparseTrieUpdate`].
-    ///
-    /// This task runs until there are no further updates to process.
-    ///
-    /// This returns a handle to await the final state root and to interact with the tasks (e.g.
-    /// canceling)
-    pub fn spawn<P, F, I: ExecutableTxIterator<Evm>>(
-        &self,
-        env: ExecutionEnv<Evm>,
-        transactions: I,
-        provider_builder: StateProviderBuilder<N, P>,
-        multiproof_provider_factory: F,
-        config: &TreeConfig,
-        parallel_bal_execution: bool,
-        state_root_handle: Option<StateRootHandle>,
-    ) -> IteratorPayloadHandle<Evm, I, N>
-    where
-        P: BlockReader + StateProviderFactory + StateReader + Clone + 'static,
-        F: DatabaseProviderROFactory<Provider: TrieCursorFactory + HashedCursorFactory>
-            + Clone
-            + Send
-            + Sync
-            + 'static,
-    {
-        self.inner.lock().spawn(
-            env,
-            transactions,
-            provider_builder,
-            multiproof_provider_factory,
-            config,
-            parallel_bal_execution,
-            state_root_handle,
-        )
-    }
-
-    /// Spawns a task that exclusively handles cache prewarming for transaction execution.
-    ///
-    /// Returns a [`PayloadHandle`] to communicate with the task.
-    pub fn spawn_cache_exclusive<P, I: ExecutableTxIterator<Evm>>(
-        &self,
-        env: ExecutionEnv<Evm>,
-        transactions: I,
-        provider_builder: StateProviderBuilder<N, P>,
-    ) -> IteratorPayloadHandle<Evm, I, N>
-    where
-        P: BlockReader + StateProviderFactory + StateReader + Clone + 'static,
-    {
-        self.inner.lock().spawn_cache_exclusive(env, transactions, provider_builder)
-    }
-
-    /// Updates the execution cache with the post-execution state from an inserted block.
-    ///
-    /// This is used when blocks are inserted directly (e.g., locally built blocks by sequencers)
-    /// to ensure the cache remains warm for subsequent block execution.
-    ///
-    /// The cache enables subsequent blocks to reuse account, storage, and bytecode data without
-    /// hitting the database, maintaining performance consistency.
-    pub fn on_inserted_executed_block(
-        &self,
-        block_with_parent: BlockWithParent,
-        bundle_state: &BundleState,
-    ) {
-        self.inner.lock().on_inserted_executed_block(block_with_parent, bundle_state)
-    }
-
-    /// Returns a [`SavedCache`] for the given parent hash.
-    ///
-    /// If the given hash matches what is recently cached, the existing cache is reused.
-    /// Otherwise, a new cache instance is created.
-    pub fn cache_for(&self, parent_hash: B256) -> SavedCache {
-        self.inner.lock().cache_for(parent_hash)
-    }
-
-    /// Spawns a standalone state root computation task without full payload processing.
-    ///
-    /// Returns a [`StateRootHandle`] that provides a channel to send `SparseTrieUpdates` and
-    /// a receiver for the final state root result.
-    pub fn spawn_state_root<F>(
-        &self,
-        multiproof_provider_factory: F,
-        parent_state_root: B256,
-        halve_workers: bool,
-        config: &TreeConfig,
-    ) -> StateRootHandle
-    where
-        F: DatabaseProviderROFactory<Provider: TrieCursorFactory + HashedCursorFactory>
-            + Clone
-            + Send
-            + Sync
-            + 'static,
-    {
-        self.inner.lock().spawn_state_root(
-            multiproof_provider_factory,
-            parent_state_root,
-            halve_workers,
-            config,
-        )
-    }
-}
-
-impl<Evm> WaitForCaches for PayloadProcessor<Evm>
-where
-    Evm: ConfigureEvm,
-{
-    fn wait_for_caches(&self) -> CacheWaitDurations {
-        debug!(target: "engine::tree::payload_processor", "Waiting for execution cache and sparse trie locks");
-
-        // Wait for both caches in parallel using std threads
-        let guard = self.inner.lock();
-        let execution_cache = guard.execution_cache.clone();
-        let sparse_trie = guard.sparse_state_trie.clone();
-        drop(guard);
-
-        // Use channels and spawn_blocking instead of std::thread::spawn
-        let (execution_tx, execution_rx) = std::sync::mpsc::channel();
-        let (sparse_trie_tx, sparse_trie_rx) = std::sync::mpsc::channel();
-
-        self.executor.spawn_blocking_named("wait-exec-cache", move || {
-            let _ = execution_tx.send(execution_cache.wait_for_availability());
-        });
-        self.executor.spawn_blocking_named("wait-sparse-tri", move || {
-            let _ = sparse_trie_tx.send(sparse_trie.wait_for_availability());
-        });
-
-        let execution_cache_duration =
-            execution_rx.recv().expect("execution cache wait task failed to send result");
-        let sparse_trie_duration =
-            sparse_trie_rx.recv().expect("sparse trie wait task failed to send result");
-
-        debug!(
-            target: "engine::tree::payload_processor",
-            ?execution_cache_duration,
-            ?sparse_trie_duration,
-            "Execution cache and sparse trie locks acquired"
-        );
-        CacheWaitDurations {
-            execution_cache: execution_cache_duration,
-            sparse_trie: sparse_trie_duration,
-        }
-    }
-}
-
-/// Inner payload processor implementation.
-#[derive(Debug)]
-pub struct PayloadProcessorInner<Evm>
 where
     Evm: ConfigureEvm,
 {
@@ -331,8 +101,6 @@ where
     cache_metrics: Option<CachedStateMetrics>,
     /// Metrics for shared execution cache state.
     cache_state_metrics: Option<CachedStateCacheMetrics>,
-    /// Metrics for trie operations
-    trie_metrics: MultiProofTaskMetrics,
     /// Cross-block cache size in bytes.
     cross_block_cache_size: usize,
     /// Whether transactions should not be executed on prewarming task.
@@ -345,36 +113,23 @@ where
     precompile_cache_disabled: bool,
     /// Precompile cache map.
     precompile_cache_map: PrecompileCacheMap<SpecFor<Evm>>,
-    /// A pruned `SparseStateTrie`, kept around as a cache of already revealed trie nodes and to
-    /// re-use allocated memory. Stored with the block hash it was computed for to enable trie
-    /// preservation across sequential payload validations.
-    sparse_state_trie: SharedPreservedSparseTrie,
-    /// LFU hot-slot capacity: max storage slots retained across prune cycles.
-    sparse_trie_max_hot_slots: usize,
-    /// LFU hot-account capacity: max account addresses retained across prune cycles.
-    sparse_trie_max_hot_accounts: usize,
-    /// Whether sparse trie cache pruning is fully disabled.
-    disable_sparse_trie_cache_pruning: bool,
     /// Whether to disable BAL-driven parallel state root computation.
     /// Only valid when BAL parallel execution is also disabled.
     disable_bal_parallel_state_root: bool,
     /// Whether BAL state prefetching during prewarm is disabled.
     disable_bal_batch_io: bool,
+    /// Whether block execution may reuse transaction prewarming results.
+    reuse_prewarm_results: bool,
     /// Dedicated blocking pool for warming the BAL read-set, created lazily on the first BAL block
-    /// (see [`Self::bal_prewarm_pool`]). Its threads exit when the processor is dropped.
-    bal_prewarm_pool: OnceLock<Arc<bal_prewarm_pool::BalPrewarmPool>>,
+    /// (see [`Self::bal_prewarm_pool`]). Shared between clones; its threads exit when the last
+    /// clone of the processor is dropped.
+    bal_prewarm_pool: Arc<OnceLock<Arc<bal_prewarm_pool::BalPrewarmPool>>>,
 }
 
-impl<N, Evm> PayloadProcessorInner<Evm>
+impl<Evm> PayloadProcessor<Evm>
 where
-    N: NodePrimitives,
-    Evm: ConfigureEvm<Primitives = N>,
+    Evm: ConfigureEvm,
 {
-    /// Returns a reference to the workload executor driving payload tasks.
-    pub const fn executor(&self) -> &Runtime {
-        &self.executor
-    }
-
     /// Creates a new payload processor.
     pub fn new(
         executor: Runtime,
@@ -385,25 +140,26 @@ where
         Self {
             executor,
             execution_cache: Default::default(),
-            trie_metrics: Default::default(),
             cross_block_cache_size: config.cross_block_cache_size(),
             disable_transaction_prewarming: config.disable_prewarming(),
             evm_config,
             disable_state_cache: config.disable_state_cache(),
             precompile_cache_disabled: config.precompile_cache_disabled(),
             precompile_cache_map,
-            sparse_state_trie: SharedPreservedSparseTrie::default(),
-            sparse_trie_max_hot_slots: config.sparse_trie_max_hot_slots(),
-            sparse_trie_max_hot_accounts: config.sparse_trie_max_hot_accounts(),
-            disable_sparse_trie_cache_pruning: config.disable_sparse_trie_cache_pruning(),
             cache_metrics: (!config.disable_cache_metrics())
                 .then(|| CachedStateMetrics::zeroed(CachedStateMetricsSource::Engine)),
             cache_state_metrics: (!config.disable_cache_metrics())
                 .then(CachedStateCacheMetrics::default),
             disable_bal_parallel_state_root: config.disable_bal_parallel_state_root(),
             disable_bal_batch_io: config.disable_bal_batch_io(),
-            bal_prewarm_pool: OnceLock::new(),
+            reuse_prewarm_results: config.prewarm_reuse(),
+            bal_prewarm_pool: Default::default(),
         }
+    }
+
+    /// Returns a reference to the workload executor driving payload tasks.
+    pub const fn executor(&self) -> &Runtime {
+        &self.executor
     }
 
     /// Returns the dedicated BAL read-set prewarm pool, spawning its blocking worker threads on
@@ -415,158 +171,74 @@ where
             })
             .clone()
     }
+
+    /// Returns the shared execution cache handle used for engine backpressure.
+    pub(crate) fn execution_cache(&self) -> PayloadExecutionCache {
+        self.execution_cache.clone()
+    }
 }
 
-impl<N, Evm> PayloadProcessorInner<Evm>
+impl<Evm> PayloadProcessor<Evm>
 where
-    N: NodePrimitives,
-    Evm: ConfigureEvm<Primitives = N> + 'static,
+    Evm: ConfigureEvm + 'static,
 {
-    /// Inner implementation of [`PayloadProcessor::spawn`].
-    #[instrument(
-        level = "debug",
-        target = "engine::tree::payload_processor",
-        name = "payload processor",
-        skip_all
-    )]
-    fn spawn<P, F, I: ExecutableTxIterator<Evm>>(
+    /// Spawns transaction conversion and cache prewarming, optionally wiring prewarm output into
+    /// an externally-owned state-root task.
+    #[instrument(level = "debug", target = "engine::tree::payload_processor", skip_all)]
+    pub fn spawn_with_state_root_streams<P, I: ExecutableTxIterator<Evm>>(
         &self,
         env: ExecutionEnv<Evm>,
         transactions: I,
-        provider_builder: StateProviderBuilder<N, P>,
-        multiproof_provider_factory: F,
-        config: &TreeConfig,
+        state_provider_factory: OverlayStateProviderFactory<P, Evm::Primitives>,
+        hint_stream: Option<StateRootHintStream>,
+        hashed_update_stream: Option<StateRootUpdateStream>,
         parallel_bal_execution: bool,
-        state_root_handle: Option<StateRootHandle>,
-    ) -> IteratorPayloadHandle<Evm, I, N>
+    ) -> IteratorPayloadHandle<Evm, I>
     where
-        P: BlockReader + StateProviderFactory + StateReader + Clone + 'static,
-        F: DatabaseProviderROFactory<Provider: TrieCursorFactory + HashedCursorFactory>
-            + Clone
-            + Send
-            + Sync
+        P: DatabaseProviderFactory + Clone + 'static,
+        P::Provider: BlockNumReader
+            + PruneCheckpointReader
+            + StageCheckpointReader
+            + ChangeSetReader
+            + StorageChangeSetReader
+            + StorageSettingsCache
+            + HistoryReader
             + 'static,
     {
-        // start preparing transactions immediately
-        let (prewarm_rx, execution_rx) =
-            self.spawn_tx_iterator(transactions, env.transaction_count);
-
-        let span = Span::current();
-
-        // Reuse a `StateRootHandle` preserved across payload-processor spawns when present;
-        // otherwise spawn a fresh one (okx: preserve StateRootHandle across spawns).
-        let state_root_handle = state_root_handle.unwrap_or_else(|| {
-            let halve_workers =
-                env.transaction_count <= Self::SMALL_BLOCK_PROOF_WORKER_TX_THRESHOLD;
-            self.spawn_state_root(
-                multiproof_provider_factory,
-                env.parent_state_root,
-                halve_workers,
-                config,
-            )
-        });
-        // BAL blocks only bypass the normal execution state hook when the validator decided that
-        // the parallel BAL executor will consume this block. If not, treat the BAL as absent here
-        // so the block follows today's sequential execution and transaction-prewarm path.
-        //
-        // In the parallel BAL path, prewarm owns BAL-derived sparse-trie updates and optional
-        // BAL state prefetching. State-cache disabled mode still uses the BAL executor, but
-        // `saved_cache` is absent below, so prewarm skips cache-backed state prefetching.
-        // `disable_bal_batch_io` controls the prefetch half when a cache exists.
-        let install_state_hook = !parallel_bal_execution;
+        let prewarm_transactions =
+            self.prewarms_transactions(env.transaction_count, parallel_bal_execution);
+        let (prewarm_rx, execution_rx) = self.spawn_tx_iterator(
+            transactions,
+            env.transaction_count,
+            parallel_bal_execution,
+            prewarm_transactions,
+        );
         let prewarm_handle = self.spawn_caching_with(
             env,
             prewarm_rx,
-            provider_builder,
-            Some(state_root_handle.updates_tx().clone()),
+            state_provider_factory,
+            hint_stream,
+            hashed_update_stream,
             parallel_bal_execution,
         );
-
-        PayloadHandle {
-            state_root_handle: Some(state_root_handle),
-            install_state_hook,
-            prewarm_handle,
-            transactions: execution_rx,
-            _span: span,
-        }
+        PayloadHandle { prewarm_handle, transactions: execution_rx, _span: Span::current() }
     }
 
-    /// Inner implementation of [`PayloadProcessor::spawn_cache_exclusive`].
-    #[instrument(level = "debug", target = "engine::tree::payload_processor", skip_all)]
-    pub fn spawn_cache_exclusive<P, I: ExecutableTxIterator<Evm>>(
+    /// Whether the prewarm task will consume converted transactions, i.e. whether
+    /// [`Self::spawn_caching_with`] ends up in [`PrewarmMode::Transactions`].
+    ///
+    /// This is the only place the decision is made: the tx iterator uses it to skip creating the
+    /// prewarm channel and cloning every transaction into it, and the resulting `Option` receiver
+    /// then selects the mode, so the two cannot disagree.
+    const fn prewarms_transactions(
         &self,
-        env: ExecutionEnv<Evm>,
-        transactions: I,
-        provider_builder: StateProviderBuilder<N, P>,
-    ) -> IteratorPayloadHandle<Evm, I, N>
-    where
-        P: BlockReader + StateProviderFactory + StateReader + Clone + 'static,
-    {
-        let (prewarm_rx, execution_rx) =
-            self.spawn_tx_iterator(transactions, env.transaction_count);
-        let prewarm_handle =
-            self.spawn_caching_with(env, prewarm_rx, provider_builder, None, false);
-        PayloadHandle {
-            state_root_handle: None,
-            install_state_hook: false,
-            prewarm_handle,
-            transactions: execution_rx,
-            _span: Span::current(),
-        }
+        transaction_count: usize,
+        parallel_bal_execution: bool,
+    ) -> bool {
+        !parallel_bal_execution &&
+            !self.disable_transaction_prewarming &&
+            transaction_count >= SMALL_BLOCK_TX_THRESHOLD
     }
-
-    /// Spawns state root computation pipeline (multiproof + sparse trie tasks).
-    ///
-    /// The returned [`StateRootHandle`] provides:
-    /// - [`StateRootHandle::state_hook`] — an [`OnStateHook`] to stream state updates during
-    ///   execution.
-    /// - [`StateRootHandle::state_root`] — blocks until the state root is computed and returns the
-    ///   state root.
-    ///
-    /// The state hook **must** be dropped after execution to signal the end of state updates.
-    ///
-    /// When `halve_workers` is true, the proof worker pool is halved (for small blocks where
-    /// fewer transactions produce fewer state changes and most workers would be idle).
-    #[instrument(level = "debug", target = "engine::tree::payload_processor", skip_all)]
-    pub fn spawn_state_root<F>(
-        &self,
-        multiproof_provider_factory: F,
-        parent_state_root: B256,
-        halve_workers: bool,
-        config: &TreeConfig,
-    ) -> StateRootHandle
-    where
-        F: DatabaseProviderROFactory<Provider: TrieCursorFactory + HashedCursorFactory>
-            + Clone
-            + Send
-            + Sync
-            + 'static,
-    {
-        let (updates_tx, from_multi_proof) = crossbeam_channel::unbounded();
-
-        let task_ctx = ProofTaskCtx::new(multiproof_provider_factory);
-        #[cfg(feature = "trie-debug")]
-        let task_ctx = task_ctx.with_proof_jitter(config.proof_jitter());
-        let proof_handle = ProofWorkerHandle::new(&self.executor, task_ctx, halve_workers);
-
-        let (state_root_tx, state_root_rx) = channel();
-        let (hashed_state_tx, hashed_state_rx) = channel();
-
-        self.spawn_sparse_trie_task(
-            proof_handle,
-            state_root_tx,
-            hashed_state_tx,
-            from_multi_proof,
-            parent_state_root,
-            config.multiproof_chunk_size(),
-        );
-
-        StateRootHandle::new(parent_state_root, updates_tx, state_root_rx, hashed_state_rx)
-    }
-
-    /// Transaction count threshold below which proof workers are halved, since fewer transactions
-    /// produce fewer state changes and most workers would be idle overhead.
-    const SMALL_BLOCK_PROOF_WORKER_TX_THRESHOLD: usize = 30;
 
     /// Transaction count threshold below which sequential conversion is used.
     ///
@@ -585,20 +257,32 @@ where
     /// waiting for rayon scheduling.
     const PARALLEL_PREFETCH_COUNT: usize = 4;
 
+    /// Size of the first parallel tx batch in non-BAL path.
+    const FIRST_PARALLEL_TX_WINDOW_SIZE: usize = 64;
+
     /// Spawns a task advancing transaction env iterator and streaming updates through a channel.
     ///
     /// For blocks with fewer than [`Self::SMALL_BLOCK_TX_THRESHOLD`] transactions, uses
     /// sequential iteration to avoid rayon overhead. For larger blocks, uses rayon parallel
-    /// iteration with [`ForEachOrdered`] to convert transactions in parallel while streaming
-    /// results to execution in the original transaction order.
+    /// iteration to convert transactions in parallel while streaming results to execution.
+    ///
+    /// When `parallel_bal_execution` is disabled, preserves the original transaction order.
+    /// Otherwise, streams results as they become available.
+    ///
+    /// The prewarm channel is only created when `prewarm_transactions` is set, see
+    /// [`Self::prewarms_transactions`]; otherwise no transaction is cloned into it.
     #[instrument(level = "debug", target = "engine::tree::payload_processor", skip_all)]
     fn spawn_tx_iterator<I: ExecutableTxIterator<Evm>>(
         &self,
         transactions: I,
         transaction_count: usize,
-    ) -> (IteratorPrewarmTxReceiver<Evm, I>, IteratorExecuteTxReceiver<Evm, I>) {
-        let (prewarm_tx, prewarm_rx) = mpsc::sync_channel(transaction_count);
+        parallel_bal_execution: bool,
+        prewarm_transactions: bool,
+    ) -> (Option<IteratorPrewarmTxReceiver<Evm, I>>, IteratorExecuteTxReceiver<Evm, I>) {
+        let (prewarm_tx, prewarm_rx) =
+            prewarm_transactions.then(|| mpsc::sync_channel(transaction_count)).unzip();
         let (execute_tx, execute_rx) = crossbeam_channel::bounded(transaction_count);
+        let parent_span = Span::current();
 
         if transaction_count == 0 {
             // Empty block — nothing to do.
@@ -611,45 +295,121 @@ where
                 "using sequential sig recovery for small block"
             );
             self.executor.spawn_blocking_named("tx-iterator", move || {
+                // Restore the parent even when the worker span is filtered out.
+                let _parent = parent_span.enter();
+                let _span = debug_span!(target: "engine::tree::payload_processor", "tx_iterator", transaction_count).entered();
                 let (transactions, convert) = transactions.into_parts();
-                convert_serial(transactions.into_iter(), &convert, &prewarm_tx, &execute_tx);
+                convert_serial(
+                    transactions.into_iter(),
+                    &convert,
+                    prewarm_tx.as_ref(),
+                    &execute_tx,
+                );
             });
         } else {
             // Parallel path — recover signatures in parallel on rayon, stream results
-            // to execution in order via `for_each_ordered`.
-            //
-            // To avoid a ~1ms stall waiting for rayon to schedule index 0, the first
-            // few transactions are recovered sequentially and sent immediately before
-            // entering the parallel iterator for the remainder.
-            let prefetch = Self::PARALLEL_PREFETCH_COUNT.min(transaction_count);
+            // to prewarming and execution.
             let executor = self.executor.clone();
             self.executor.spawn_blocking_named("tx-iterator", move || {
+                let _parent = parent_span.enter();
+                let _span = debug_span!(target: "engine::tree::payload_processor", "tx_iterator", transaction_count).entered();
                 let (transactions, convert) = transactions.into_parts();
-                let mut all: Vec<_> = transactions.into_iter().collect();
-                let rest = all.split_off(prefetch.min(all.len()));
+                if parallel_bal_execution {
+                    // With BALs, we don't care about the order of transactions in execution and
+                    // prewarming, so we don't have to use `for_each_ordered_in`.
+                    let parent_span = Span::current();
+                    executor.cpu_pool().install(|| {
+                        let _parent = parent_span.enter();
+                        let span = debug_span!(target: "engine::tree::payload_processor", "convert_transactions").or_current();
+                        let _entered = span.enter();
+                        let _ = transactions
+                            .into_par_iter()
+                            .enumerate()
+                            // Feed the ordered commit loop before recovering distant transactions.
+                            .by_exponential_blocks()
+                            .try_for_each(|(idx, tx)| {
+                                let _parent = span.enter();
+                                let _span = trace_span!(target: "engine::tree::payload_processor", "convert_transaction", idx).entered();
+                                let tx = convert.convert(tx).map(WithTxEnv::new);
+                                if let (Some(prewarm_tx), Ok(tx)) = (&prewarm_tx, &tx) {
+                                    let _ = prewarm_tx.send((idx, tx.clone()));
+                                }
+                                let disconnected = execute_tx.send((idx, tx)).is_err();
+                                trace!(target: "engine::tree::payload_processor", idx, "yielded transaction");
+                                // Recovery failures are adjudicated in transaction order by
+                                // the BAL commit loop. Earlier slots may still be unconverted.
+                                if disconnected {
+                                    Err(())
+                                } else {
+                                    Ok(())
+                                }
+                            });
+                    });
+                } else {
+                    // To avoid a ~1ms stall waiting for rayon to schedule index 0, the first
+                    // few transactions are recovered sequentially and sent immediately before
+                    // entering the parallel iterator for the remainder.
+                    let prefetch = Self::PARALLEL_PREFETCH_COUNT.min(transaction_count);
+                    let mut iter = transactions.into_iter();
 
-                // Convert the first few transactions sequentially so execution can
-                // start immediately without waiting for rayon work-stealing.
-                convert_serial(all.into_iter(), &convert, &prewarm_tx, &execute_tx);
+                    // Convert the first few transactions sequentially so execution can
+                    // start immediately without waiting for rayon work-stealing.
+                    if !convert_serial(
+                        iter.by_ref().take(prefetch),
+                        &convert,
+                        prewarm_tx.as_ref(),
+                        &execute_tx,
+                    ) {
+                        return
+                    }
 
-                // Convert the remaining transactions in parallel.
-                rest.into_par_iter()
-                    .enumerate()
-                    .map(|(i, tx)| {
-                        let idx = i + prefetch;
-                        let tx = convert.convert(tx);
-                        (idx, tx)
-                    })
-                    .for_each_ordered_in(executor.cpu_pool(), |(idx, tx)| {
-                        let tx = tx.map(|tx| {
-                            let tx = WithTxEnv::new(tx);
-                            let _ = prewarm_tx.send((idx, tx.clone()));
-                            tx
-                        });
-                        let _ = execute_tx.send((idx, tx));
-                        trace!(target: "engine::tree::payload_processor", idx, "yielded transaction");
-                        });
-                        });
+                    let mut iter = iter.enumerate();
+
+                    let mut batch_size = Self::FIRST_PARALLEL_TX_WINDOW_SIZE;
+
+                    // Without BALs, we need to preserve the initial order of transactions.
+                    // Process exponentially increasing windows to make sure that first transactions are prioritized.
+                    let parent_span = Span::current();
+                    executor.cpu_pool().install(move || {
+                        let _parent = parent_span.enter();
+                        let span = debug_span!(target: "engine::tree::payload_processor", "convert_transactions").or_current();
+                        let _entered = span.enter();
+                        loop {
+                            let chunk = iter
+                                .by_ref()
+                                .take(batch_size)
+                                .collect::<Vec<_>>();
+                            if chunk.is_empty() {
+                                break;
+                            }
+
+                            batch_size = batch_size.saturating_mul(2);
+
+                            let chunk = chunk
+                                .into_par_iter()
+                                .map(|(i, tx)| {
+                                    let idx = i + prefetch;
+                                    let _parent = span.enter();
+                                    let _span = trace_span!(target: "engine::tree::payload_processor", "convert_transaction", idx).entered();
+                                    let tx = convert.convert(tx).map(WithTxEnv::new);
+                                    (idx, tx)
+                                })
+                                .collect::<Vec<_>>();
+
+                            for (idx, tx) in chunk {
+                                let failed = tx.is_err();
+                                if let (Some(prewarm_tx), Ok(tx)) = (&prewarm_tx, &tx) {
+                                    let _ = prewarm_tx.send((idx, tx.clone()));
+                                }
+                                if execute_tx.send((idx, tx)).is_err() || failed {
+                                    return
+                                }
+                                trace!(target: "engine::tree::payload_processor", idx, "yielded transaction");
+                            }
+                        }
+                    });
+                }
+            });
         }
 
         (prewarm_rx, execute_rx)
@@ -664,26 +424,48 @@ where
     fn spawn_caching_with<P>(
         &self,
         env: ExecutionEnv<Evm>,
-        transactions: mpsc::Receiver<(usize, impl ExecutableTxFor<Evm> + Clone + Send + 'static)>,
-        provider_builder: StateProviderBuilder<N, P>,
-        to_sparse_trie_task: Option<CrossbeamSender<StateRootMessage>>,
+        transactions: Option<
+            mpsc::Receiver<(usize, impl ExecutableTxFor<Evm> + Clone + Send + Sync + 'static)>,
+        >,
+        state_provider_factory: OverlayStateProviderFactory<P, Evm::Primitives>,
+        hint_stream: Option<StateRootHintStream>,
+        hashed_update_stream: Option<StateRootUpdateStream>,
         parallel_bal_execution: bool,
-    ) -> CacheTaskHandle<N::Receipt>
+    ) -> CacheTaskHandle<<Evm::Primitives as NodePrimitives>::Receipt, HaltReasonFor<Evm>>
     where
-        P: BlockReader + StateProviderFactory + StateReader + Clone + 'static,
+        P: DatabaseProviderFactory + Clone + 'static,
+        P::Provider: BlockNumReader
+            + PruneCheckpointReader
+            + StageCheckpointReader
+            + ChangeSetReader
+            + StorageChangeSetReader
+            + StorageSettingsCache
+            + HistoryReader
+            + 'static,
     {
+        // Each mode carries the capability its producers use; the rest is dropped here, so
+        // unused capabilities do not keep the state-root task's update channel open.
         let mode = if parallel_bal_execution {
-            PrewarmMode::BlockAccessList(
-                env.decoded_bal.clone().expect("BAL dispatch implies decoded BAL"),
-            )
-        } else if self.disable_transaction_prewarming ||
-            env.transaction_count < SMALL_BLOCK_TX_THRESHOLD
-        {
-            PrewarmMode::Skipped
+            PrewarmMode::BlockAccessList {
+                bal: env.decoded_bal.clone().expect("BAL dispatch implies decoded BAL"),
+                updates: hashed_update_stream,
+            }
+        } else if let Some(pending) = transactions {
+            PrewarmMode::Transactions { pending, hints: hint_stream }
         } else {
-            PrewarmMode::Transactions(transactions)
+            PrewarmMode::Skipped
         };
         let saved_cache = self.disable_state_cache.not().then(|| self.cache_for(env.parent_hash));
+
+        // Reused results replace whole transaction executions, which is only equivalent for
+        // configurations that opt in, without block access lists and EIP-8037 multidimensional
+        // block gas.
+        let prewarm_results = (self.reuse_prewarm_results &&
+            matches!(mode, PrewarmMode::Transactions { .. }) &&
+            env.decoded_bal.is_none() &&
+            cfg_reuses_prewarm_results(&env.evm_env.cfg_env) &&
+            self.evm_config.reuses_prewarm_results())
+        .then(|| Arc::new(PrewarmResults::new(env.transaction_count)));
 
         let executed_tx_index = Arc::new(AtomicUsize::new(0));
         // configure prewarming
@@ -691,7 +473,7 @@ where
             env,
             evm_config: self.evm_config.clone(),
             saved_cache: saved_cache.clone(),
-            provider: provider_builder,
+            provider: state_provider_factory,
             bal_prewarm_pool: parallel_bal_execution.then(|| self.bal_prewarm_pool()),
             metrics: PrewarmMetrics::default(),
             cache_metrics: self.cache_metrics.clone(),
@@ -702,14 +484,11 @@ where
             precompile_cache_map: self.precompile_cache_map.clone(),
             disable_bal_parallel_state_root: self.disable_bal_parallel_state_root,
             disable_bal_batch_io: self.disable_bal_batch_io,
+            prewarm_results: prewarm_results.clone(),
         };
 
-        let (prewarm_task, to_prewarm_task) = PrewarmCacheTask::new(
-            self.executor.clone(),
-            self.execution_cache.clone(),
-            prewarm_ctx,
-            to_sparse_trie_task,
-        );
+        let (prewarm_task, to_prewarm_task) =
+            PrewarmCacheTask::new(self.executor.clone(), self.execution_cache.clone(), prewarm_ctx);
         {
             let to_prewarm_task = to_prewarm_task.clone();
             self.executor.spawn_blocking_named("prewarm", move || {
@@ -721,6 +500,7 @@ where
             saved_cache,
             to_prewarm_task: Some(to_prewarm_task),
             executed_tx_index,
+            prewarm_results,
             cache_metrics: self.cache_metrics.clone(),
         }
     }
@@ -745,141 +525,13 @@ where
         }
     }
 
-    /// Spawns the [`SparseTrieCacheTask`] for this payload processor.
+    /// Updates the execution cache with the post-execution state from an inserted block.
     ///
-    /// The trie is preserved when the new payload is a child of the previous one.
-    fn spawn_sparse_trie_task(
-        &self,
-        proof_worker_handle: ProofWorkerHandle,
-        state_root_tx: mpsc::Sender<Result<StateRootComputeOutcome, ParallelStateRootError>>,
-        hashed_state_tx: mpsc::Sender<HashedPostState>,
-        from_multi_proof: CrossbeamReceiver<StateRootMessage>,
-        parent_state_root: B256,
-        chunk_size: usize,
-    ) {
-        let preserved_sparse_trie = self.sparse_state_trie.clone();
-        let trie_metrics = self.trie_metrics.clone();
-        let max_hot_slots = self.sparse_trie_max_hot_slots;
-        let max_hot_accounts = self.sparse_trie_max_hot_accounts;
-        let disable_cache_pruning = self.disable_sparse_trie_cache_pruning;
-        let executor = self.executor.clone();
-
-        let parent_span = Span::current();
-        self.executor.spawn_blocking_named("sparse-trie", move || {
-            reth_tasks::once!(increase_thread_priority);
-
-            let _enter = debug_span!(target: "engine::tree::payload_processor", parent: parent_span, "sparse_trie_task")
-                .entered();
-
-            // Reuse a stored SparseStateTrie if available, applying continuation logic.
-            // If this payload's parent state root matches the preserved trie's anchor,
-            // we can reuse the pruned trie structure. Otherwise, we clear the trie but
-            // keep allocations.
-            let start = Instant::now();
-            let preserved = preserved_sparse_trie.take();
-            trie_metrics
-                .sparse_trie_cache_wait_duration_histogram
-                .record(start.elapsed().as_secs_f64());
-
-            let mut sparse_state_trie = preserved
-                .map(|preserved| preserved.into_trie_for(parent_state_root))
-                .unwrap_or_else(|| {
-                    debug!(
-                        target: "engine::tree::payload_processor",
-                        "Creating new sparse trie - no preserved trie available"
-                    );
-                    let default_trie = RevealableSparseTrie::blind_from(
-                        ConfigurableSparseTrie::Arena(ArenaParallelSparseTrie::default()),
-                    );
-                    SparseStateTrie::default()
-                        .with_accounts_trie(default_trie.clone())
-                        .with_default_storage_trie(default_trie)
-                        .with_updates(true)
-                });
-            sparse_state_trie.set_hot_cache_capacities(max_hot_slots, max_hot_accounts);
-
-            let mut task = SparseTrieCacheTask::new_with_trie(
-                &executor,
-                from_multi_proof,
-                hashed_state_tx,
-                proof_worker_handle,
-                trie_metrics.clone(),
-                sparse_state_trie,
-                parent_state_root,
-                chunk_size,
-            );
-
-            let result = task.run();
-
-            // Acquire the guard before sending the result to prevent a race condition:
-            // Without this, the next block could start after send() but before store(),
-            // causing take() to return None and forcing it to create a new empty trie
-            // instead of reusing the preserved one. Holding the guard ensures the next
-            // block's take() blocks until we've stored the trie for reuse.
-            let mut guard = preserved_sparse_trie.lock();
-
-            let task_result = result.as_ref().ok().cloned();
-            // Send state root computation result - next block may start but will block on take()
-            if state_root_tx.send(result).is_err() {
-                // Receiver dropped - payload was likely invalid or cancelled.
-                // Clear the trie instead of preserving potentially invalid state.
-                debug!(
-                    target: "engine::tree::payload_processor",
-                    "State root receiver dropped, clearing trie"
-                );
-                let (trie, deferred) = task.into_cleared_trie(
-                    SPARSE_TRIE_MAX_NODES_SHRINK_CAPACITY,
-                    SPARSE_TRIE_MAX_VALUES_SHRINK_CAPACITY,
-                );
-                guard.store(PreservedSparseTrie::cleared(trie));
-                drop(guard);
-                executor.spawn_drop(deferred);
-                return;
-            }
-
-            // Only preserve the trie as anchored if computation succeeded.
-            // A failed computation may have left the trie in a partially updated state.
-            let _enter =
-                debug_span!(target: "engine::tree::payload_processor", "preserve").entered();
-            let deferred = if let Some(result) = task_result {
-                let start = Instant::now();
-                let (trie, deferred) = task.into_trie_for_reuse(
-                    max_hot_slots,
-                    max_hot_accounts,
-                    SPARSE_TRIE_MAX_NODES_SHRINK_CAPACITY,
-                    SPARSE_TRIE_MAX_VALUES_SHRINK_CAPACITY,
-                    disable_cache_pruning,
-                    &result.trie_updates,
-                );
-                trie_metrics
-                    .into_trie_for_reuse_duration_histogram
-                    .record(start.elapsed().as_secs_f64());
-                trie_metrics
-                    .sparse_trie_retained_memory_bytes
-                    .set(trie.memory_size() as f64);
-                trie_metrics
-                    .sparse_trie_retained_storage_tries
-                    .set(trie.retained_storage_tries_count() as f64);
-                guard.store(PreservedSparseTrie::anchored(trie, result.state_root));
-                deferred
-            } else {
-                debug!(
-                    target: "engine::tree::payload_processor",
-                    "State root computation failed, clearing trie"
-                );
-                let (trie, deferred) = task.into_cleared_trie(
-                    SPARSE_TRIE_MAX_NODES_SHRINK_CAPACITY,
-                    SPARSE_TRIE_MAX_VALUES_SHRINK_CAPACITY,
-                );
-                guard.store(PreservedSparseTrie::cleared(trie));
-                deferred
-            };
-            drop(guard);
-            executor.spawn_drop(deferred);
-        });
-    }
-
-    /// Inner implementation of [`PayloadProcessor::on_inserted_executed_block`].
+    /// This is used when blocks are inserted directly (e.g., locally built blocks by sequencers)
+    /// to ensure the cache remains warm for subsequent block execution.
+    ///
+    /// The cache enables subsequent blocks to reuse account, storage, and bytecode data without
+    /// hitting the database, maintaining performance consistency.
     pub fn on_inserted_executed_block(
         &self,
         block_with_parent: BlockWithParent,
@@ -928,111 +580,55 @@ where
     }
 }
 
-/// Converts transactions sequentially and sends them to the prewarm and execute channels.
+/// Converts transactions sequentially and sends them to the execute channel, and to the prewarm
+/// channel if there is one. Returns false on conversion failure or disconnection.
 fn convert_serial<RawTx, Tx, TxEnv, InnerTx, Recovered, Err, C>(
     iter: impl Iterator<Item = RawTx>,
     convert: &C,
-    prewarm_tx: &mpsc::SyncSender<(usize, WithTxEnv<TxEnv, Recovered>)>,
+    prewarm_tx: Option<&mpsc::SyncSender<(usize, WithTxEnv<TxEnv, Recovered>)>>,
     execute_tx: &ExecuteTxSender<TxEnv, Recovered, Err>,
-) where
+) -> bool
+where
     Tx: ExecutableTxParts<TxEnv, InnerTx, Recovered = Recovered>,
     TxEnv: Clone,
     C: ConvertTx<RawTx, Tx = Tx, Error = Err>,
 {
     for (idx, raw_tx) in iter.enumerate() {
+        let _span =
+            trace_span!(target: "engine::tree::payload_processor", "convert_transaction", idx)
+                .entered();
         let tx = convert.convert(raw_tx);
-        let tx = tx.map(|tx| WithTxEnv::new(tx));
-        if let Ok(tx) = &tx {
+        let failed = tx.is_err();
+        let tx = tx.map(WithTxEnv::new);
+        if let (Some(prewarm_tx), Ok(tx)) = (prewarm_tx, &tx) {
             let _ = prewarm_tx.send((idx, tx.clone()));
         }
-        let _ = execute_tx.send((idx, tx));
+        if execute_tx.send((idx, tx)).is_err() || failed {
+            return false
+        }
         trace!(target: "engine::tree::payload_processor", idx, "yielded transaction");
     }
+    true
 }
 
 /// Handle to all the spawned tasks.
 ///
 /// Generic over `R` (receipt type) to allow sharing `Arc<ExecutionOutcome<R>>` with the
-/// caching task without cloning the expensive `BundleState`.
+/// caching task without cloning the expensive `BundleState`, and over `H` (halt reason) of the
+/// prewarm results that execution may reuse.
 #[derive(Debug)]
-pub struct PayloadHandle<Tx, Err, R> {
-    /// Handle to the background state root computation, if spawned.
-    state_root_handle: Option<StateRootHandle>,
-    /// Whether main execution should stream per-tx state updates into the sparse trie task.
-    install_state_hook: bool,
-    // must include the receiver of the state root wired to the sparse trie
-    prewarm_handle: CacheTaskHandle<R>,
+pub struct PayloadHandle<Tx, Err, R, H> {
+    prewarm_handle: CacheTaskHandle<R, H>,
     /// Stream of block transactions and their indices in the block.
     transactions: IndexedTxReceiver<Tx, Err>,
     /// Span for tracing
     _span: Span,
 }
 
-impl<Tx, Err, R: Send + Sync + 'static> PayloadHandle<Tx, Err, R> {
-    /// Awaits the state root
-    ///
-    /// # Panics
-    ///
-    /// If payload processing was started without background tasks.
-    #[instrument(
-        level = "debug",
-        target = "engine::tree::payload_processor",
-        name = "await_state_root",
-        skip_all
-    )]
-    pub fn state_root(&mut self) -> Result<StateRootComputeOutcome, ParallelStateRootError> {
-        self.state_root_handle.as_mut().expect("state_root_handle is None").state_root()
-    }
-
-    /// Takes the state root receiver out of the handle for use with custom waiting logic
-    /// (e.g., timeout-based waiting).
-    ///
-    /// # Panics
-    ///
-    /// If payload processing was started without background tasks.
-    pub const fn take_state_root_rx(
-        &mut self,
-    ) -> mpsc::Receiver<Result<StateRootComputeOutcome, ParallelStateRootError>> {
-        self.state_root_handle.as_mut().expect("state_root_handle is None").take_state_root_rx()
-    }
-
-    /// Returns a state hook to stream execution state updates to the sparse trie cache task.
-    ///
-    /// Returns `None` when BAL-driven hashed state streaming feeds the sparse trie task.
-    pub fn state_hook(&self) -> Option<impl OnStateHook> {
-        self.install_state_hook
-            .then(|| self.state_root_handle.as_ref().map(|handle| handle.state_hook()))
-            .flatten()
-    }
-
-    /// Returns a clone of the sender that streams updates into the sparse-trie task. The BAL
-    /// execute path uses this to spawn its own sparse-trie streaming task fed from the
-    /// snapshot.
-    pub fn sparse_trie_updates_tx(&self) -> Option<CrossbeamSender<StateRootMessage>> {
-        self.state_root_handle.as_ref().map(|handle| handle.updates_tx().clone())
-    }
-
-    /// Returns a state hook that streams execution state updates to the sparse trie cache task
-    /// without sending [`StateRootMessage::FinishedStateUpdates`] when the hook is dropped.
-    ///
-    /// Returns `None` when execution should not send state updates, such as BAL-driven execution.
-    pub fn state_hook_persistent(&self) -> Option<impl OnStateHook> {
-        self.install_state_hook
-            .then(|| self.state_root_handle.as_ref().map(|handle| handle.state_hook_persistent()))
-            .flatten()
-    }
-
+impl<Tx, Err, R: Send + Sync + 'static, H> PayloadHandle<Tx, Err, R, H> {
     /// Returns a clone of the caches used by prewarming
     pub fn caches(&self) -> Option<ExecutionCache> {
         self.prewarm_handle.saved_cache.as_ref().map(|cache| cache.cache().clone())
-    }
-
-    /// Takes the [`StateRootHandle`] out of this [`PayloadHandle`].
-    ///
-    /// Returns `None` when this handle was created without a state root pipeline (e.g. via
-    /// [`PayloadProcessor::spawn_cache_exclusive`]) or when the handle has already been taken.
-    pub const fn take_state_root_handle(&mut self) -> Option<StateRootHandle> {
-        self.state_root_handle.take()
     }
 
     /// Returns engine cache metrics if a cache exists for prewarming.
@@ -1046,6 +642,11 @@ impl<Tx, Err, R: Send + Sync + 'static> PayloadHandle<Tx, Err, R> {
     /// prewarm workers can skip transactions that have already been processed.
     pub const fn executed_tx_index(&self) -> &Arc<AtomicUsize> {
         &self.prewarm_handle.executed_tx_index
+    }
+
+    /// Returns the transaction prewarming results that execution may reuse, if enabled.
+    pub(crate) fn prewarm_results(&self) -> Option<Arc<PrewarmResults<H>>> {
+        self.prewarm_handle.prewarm_results.clone()
     }
 
     /// Terminates the pre-warming transaction processing.
@@ -1078,19 +679,15 @@ impl<Tx, Err, R: Send + Sync + 'static> PayloadHandle<Tx, Err, R> {
     pub fn clone_transaction_receiver(&self) -> IndexedTxReceiver<Tx, Err> {
         self.transactions.clone()
     }
-
-    /// Takes the hashed state receiver out of the handle for use with custom waiting logic
-    pub fn take_hashed_state_rx(&mut self) -> Option<mpsc::Receiver<HashedPostState>> {
-        self.state_root_handle.as_mut().map(|handle| handle.take_hashed_state_rx())
-    }
 }
 
 /// Access to the spawned [`PrewarmCacheTask`].
 ///
 /// Generic over `R` (receipt type) to allow sharing `Arc<ExecutionOutcome<R>>` with the
-/// prewarm task without cloning the expensive `BundleState`.
+/// prewarm task without cloning the expensive `BundleState`, and over `H` (halt reason) of the
+/// prewarm results that execution may reuse.
 #[derive(Debug)]
-pub struct CacheTaskHandle<R> {
+pub struct CacheTaskHandle<R, H> {
     /// The shared cache the task operates with.
     saved_cache: Option<SavedCache>,
     /// Channel to the spawned prewarm task if any
@@ -1098,11 +695,13 @@ pub struct CacheTaskHandle<R> {
     /// Shared counter tracking the next transaction index to be executed by the main execution
     /// loop. Prewarm workers skip transactions below this index.
     executed_tx_index: Arc<AtomicUsize>,
+    /// Transaction prewarming results that execution may reuse.
+    prewarm_results: Option<Arc<PrewarmResults<H>>>,
     /// Metrics for the execution cache.
     cache_metrics: Option<CachedStateMetrics>,
 }
 
-impl<R: Send + Sync + 'static> CacheTaskHandle<R> {
+impl<R: Send + Sync + 'static, H> CacheTaskHandle<R, H> {
     /// Terminates the pre-warming transaction processing.
     ///
     /// Note: This does not terminate the task yet.
@@ -1133,7 +732,7 @@ impl<R: Send + Sync + 'static> CacheTaskHandle<R> {
     }
 }
 
-impl<R> Drop for CacheTaskHandle<R> {
+impl<R, H> Drop for CacheTaskHandle<R, H> {
     fn drop(&mut self) {
         // Ensure we always terminate on drop - send None without needing Send + Sync bounds
         if let Some(tx) = self.to_prewarm_task.take() {
@@ -1145,84 +744,198 @@ impl<R> Drop for CacheTaskHandle<R> {
     }
 }
 
-/// EVM context required to execute a block.
-#[derive(Debug, Clone)]
-pub struct ExecutionEnv<Evm: ConfigureEvm> {
-    /// Evm environment.
-    pub evm_env: EvmEnvFor<Evm>,
-    /// Hash of the block being executed.
-    pub hash: B256,
-    /// Hash of the parent block.
-    pub parent_hash: B256,
-    /// State root of the parent block.
-    /// Used for sparse trie continuation: if the preserved trie's anchor matches this,
-    /// the trie can be reused directly.
-    pub parent_state_root: B256,
-    /// Number of transactions in the block.
-    /// Used to determine parallel worker count for prewarming.
-    /// A value of 0 indicates the count is unknown.
-    pub transaction_count: usize,
-    /// Total gas used by all transactions in the block.
-    /// Used to adaptively select multiproof chunk size for optimal throughput.
-    pub gas_used: u64,
-    /// Withdrawals included in the block.
-    /// Used to generate prefetch targets for withdrawal addresses.
-    pub withdrawals: Option<Vec<Withdrawal>>,
-    /// Optional decoded BAL for the block.
-    /// Used to validate and optimize execution.
-    pub decoded_bal: Option<Arc<DecodedBal>>,
-}
-
-impl<Evm: ConfigureEvm> ExecutionEnv<Evm>
-where
-    EvmEnvFor<Evm>: Default,
-{
-    /// Creates a new [`ExecutionEnv`] with default values for testing.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub fn test_default() -> Self {
-        Self {
-            evm_env: Default::default(),
-            hash: Default::default(),
-            parent_hash: Default::default(),
-            parent_state_root: Default::default(),
-            transaction_count: 0,
-            gas_used: 0,
-            withdrawals: None,
-            decoded_bal: None,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use super::*;
     use crate::tree::{
-        payload_processor::{
-            evm_state_to_hashed_post_state, ExecutionEnv, PayloadProcessor, PayloadProcessorInner,
-        },
-        precompile_cache::PrecompileCacheMap,
-        ExecutionCache, PayloadExecutionCache, SavedCache, StateProviderBuilder, TreeConfig,
+        payload_processor::PayloadProcessor, precompile_cache::PrecompileCacheMap, ExecutionCache,
+        PayloadExecutionCache, SavedCache, TreeConfig,
     };
+    use alloy_consensus::constants::KECCAK_EMPTY;
     use alloy_eips::eip1898::{BlockNumHash, BlockWithParent};
-    use rand::Rng;
+    use alloy_primitives::{Address, B256, U256};
+    use proptest::{
+        prelude::any,
+        test_runner::{Config, TestRunner},
+    };
     use reth_chainspec::ChainSpec;
-    use reth_db_common::init::init_genesis;
-    use reth_ethereum_primitives::{EthPrimitives, TransactionSigned};
-    use reth_evm::OnStateHook;
     use reth_evm_ethereum::EthEvmConfig;
     use reth_execution_cache::CachedStatus;
-    use reth_primitives_traits::{Account, Recovered, StorageEntry};
-    use reth_provider::{
-        providers::{BlockchainProvider, OverlayBuilder, OverlayStateProviderFactory},
-        test_utils::create_test_provider_factory_with_chain_spec,
-        ChainSpecProvider, HashingWriter,
-    };
     use reth_revm::db::BundleState;
-    use reth_testing_utils::generators;
-    use reth_trie::{test_utils::state_root, HashedPostState};
-    use reth_trie_db::ChangesetCache;
-    use revm_primitives::{Address, HashMap, B256, KECCAK_EMPTY, U256};
-    use revm_state::{AccountInfo, AccountStatus, EvmState, EvmStorageSlot, TransactionId};
-    use std::sync::Arc;
+    use revm::state::AccountInfo;
+    use std::{
+        collections::HashSet,
+        process::Command,
+        sync::{atomic::Ordering, Arc, Mutex},
+    };
+    use tracing_subscriber::{
+        filter::LevelFilter, layer::SubscriberExt, registry::LookupSpan, Registry,
+    };
+
+    type TestTx = reth_evm::execute::WithTxEnv<
+        reth_evm::TxEnvFor<EthEvmConfig>,
+        reth_primitives_traits::Recovered<reth_ethereum_primitives::TransactionSigned>,
+    >;
+
+    fn converted_tx() -> TestTx {
+        TestTx {
+            tx_env: Default::default(),
+            tx: Arc::new(reth_primitives_traits::Recovered::new_unchecked(
+                reth_ethereum_primitives::TransactionSigned::Legacy(
+                    alloy_consensus::Signed::new_unchecked(
+                        alloy_consensus::TxLegacy::default(),
+                        alloy_primitives::Signature::test_signature(),
+                        B256::ZERO,
+                    ),
+                ),
+                Address::ZERO,
+            )),
+        }
+    }
+
+    fn test_processor() -> PayloadProcessor<EthEvmConfig> {
+        PayloadProcessor::new(
+            reth_tasks::Runtime::test(),
+            EthEvmConfig::new(Arc::new(ChainSpec::default())),
+            &TreeConfig::default(),
+            PrecompileCacheMap::default(),
+        )
+    }
+
+    #[test]
+    fn transaction_conversion_preserves_results() {
+        for (count, bal) in [(10, false), (200, false), (200, true)] {
+            let processor = test_processor();
+            let (prewarm, receiver) = processor.spawn_tx_iterator(
+                ((0..count).collect::<Vec<_>>(), |_| Ok::<_, std::io::Error>(converted_tx())),
+                count,
+                bal,
+                true,
+            );
+            let mut indices = Vec::new();
+            for _ in 0..count {
+                let (idx, tx) = receiver.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+                assert!(tx.is_ok());
+                indices.push(idx);
+            }
+            if bal {
+                indices.sort_unstable();
+            }
+            assert_eq!(indices, (0..count).collect::<Vec<_>>());
+            assert_eq!(prewarm.unwrap().iter().count(), count);
+        }
+    }
+
+    #[test]
+    fn transaction_conversion_stops_on_error() {
+        for (count, bal, fail_at) in
+            [(10, false, 0), (10, true, 0), (200, false, 0), (200, false, 4), (200, false, 20)]
+        {
+            let processor = test_processor();
+            let (_, receiver) = processor.spawn_tx_iterator(
+                ((0..count).collect::<Vec<_>>(), move |idx| {
+                    if idx >= fail_at {
+                        Err(std::io::Error::other("invalid transaction"))
+                    } else {
+                        Ok(converted_tx())
+                    }
+                }),
+                count,
+                bal,
+                false,
+            );
+            let mut results = Vec::new();
+            loop {
+                match receiver.recv_timeout(std::time::Duration::from_secs(10)) {
+                    Ok(tx) => results.push(tx),
+                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                    Err(err) => panic!("conversion did not terminate: {err}"),
+                }
+            }
+            assert!(results.iter().any(|(_, tx)| tx.is_err()));
+            assert!(results.len() < count);
+            if !bal {
+                assert_eq!(results.len(), fail_at + 1);
+                assert!(results.last().unwrap().1.is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn bal_transaction_conversion_preserves_all_error_slots() {
+        let count = 200;
+        let processor = test_processor();
+        let (_, receiver) = processor.spawn_tx_iterator(
+            ((0..count).collect::<Vec<_>>(), |idx| {
+                if idx % 3 == 0 {
+                    Err(std::io::Error::other("invalid transaction"))
+                } else {
+                    Ok(converted_tx())
+                }
+            }),
+            count,
+            true,
+            false,
+        );
+        let mut indices = Vec::new();
+        for _ in 0..count {
+            let (idx, tx) = receiver.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+            assert_eq!(tx.is_err(), idx % 3 == 0);
+            indices.push(idx);
+        }
+        indices.sort_unstable();
+        assert_eq!(indices, (0..count).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn dropping_payload_handle_stops_transaction_conversion() {
+        for (count, bal, pause_at) in
+            [(10, false, 0), (1000, false, 0), (1000, false, 4), (1000, true, 0)]
+        {
+            let processor = test_processor();
+            let calls = Arc::new(super::AtomicUsize::new(0));
+            let converted = calls.clone();
+            let (started_tx, started_rx) = crossbeam_channel::unbounded();
+            let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(0);
+            let (_, receiver) = processor.spawn_tx_iterator(
+                ((0..count).collect::<Vec<_>>(), move |idx| {
+                    converted.fetch_add(1, Ordering::Relaxed);
+                    if idx >= pause_at {
+                        started_tx.send(()).unwrap();
+                        let _ = release_rx.recv_timeout(std::time::Duration::from_secs(10));
+                    }
+                    Ok::<_, std::io::Error>(converted_tx())
+                }),
+                count,
+                bal,
+                false,
+            );
+            let handle = super::PayloadHandle {
+                prewarm_handle: super::CacheTaskHandle::<(), ()> {
+                    saved_cache: None,
+                    to_prewarm_task: None,
+                    executed_tx_index: Default::default(),
+                    prewarm_results: None,
+                    cache_metrics: None,
+                },
+                transactions: receiver,
+                _span: tracing::Span::none(),
+            };
+            started_rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+            drop(handle);
+            drop(release_tx);
+
+            // The converter owns the last sender, so disconnection confirms recovery exited.
+            loop {
+                match started_rx.recv_timeout(std::time::Duration::from_secs(10)) {
+                    Ok(()) => {}
+                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                    Err(err) => panic!("conversion did not terminate: {err}"),
+                }
+            }
+            assert!(calls.load(Ordering::Relaxed) < count);
+        }
+    }
 
     fn make_saved_cache(hash: B256) -> SavedCache {
         let execution_cache = ExecutionCache::new(1_000);
@@ -1232,7 +945,7 @@ mod tests {
     #[test]
     fn execution_cache_allows_single_checkout() {
         let execution_cache = PayloadExecutionCache::default();
-        let hash = B256::from([1u8; 32]);
+        let hash = B256::repeat_byte(1u8);
 
         execution_cache.update_with_guard(|slot| *slot = Some(make_saved_cache(hash)));
 
@@ -1251,7 +964,7 @@ mod tests {
     #[test]
     fn execution_cache_checkout_releases_on_drop() {
         let execution_cache = PayloadExecutionCache::default();
-        let hash = B256::from([2u8; 32]);
+        let hash = B256::repeat_byte(2u8);
 
         execution_cache.update_with_guard(|slot| *slot = Some(make_saved_cache(hash)));
 
@@ -1268,13 +981,13 @@ mod tests {
     #[test]
     fn execution_cache_mismatch_parent_clears_and_returns() {
         let execution_cache = PayloadExecutionCache::default();
-        let hash = B256::from([3u8; 32]);
+        let hash = B256::repeat_byte(3u8);
 
         execution_cache.update_with_guard(|slot| *slot = Some(make_saved_cache(hash)));
 
         // When the parent hash doesn't match (fork block), the cache is cleared,
         // hash updated on the original, and clone returned for reuse
-        let different_hash = B256::from([4u8; 32]);
+        let different_hash = B256::repeat_byte(4u8);
         let cache = execution_cache.get_cache_for(different_hash);
         assert!(cache.is_some(), "cache should be returned for reuse after clearing");
 
@@ -1289,7 +1002,7 @@ mod tests {
     #[test]
     fn execution_cache_update_after_release_succeeds() {
         let execution_cache = PayloadExecutionCache::default();
-        let initial = B256::from([5u8; 32]);
+        let initial = B256::repeat_byte(5u8);
 
         execution_cache.update_with_guard(|slot| *slot = Some(make_saved_cache(initial)));
 
@@ -1298,7 +1011,7 @@ mod tests {
 
         drop(guard);
 
-        let updated = B256::from([6u8; 32]);
+        let updated = B256::repeat_byte(6u8);
         execution_cache.update_with_guard(|slot| *slot = Some(make_saved_cache(updated)));
 
         let new_checkout = execution_cache.get_cache_for(updated);
@@ -1307,15 +1020,15 @@ mod tests {
 
     #[test]
     fn on_inserted_executed_block_populates_cache() {
-        let payload_processor = PayloadProcessorInner::new(
+        let payload_processor = PayloadProcessor::new(
             reth_tasks::Runtime::test(),
             EthEvmConfig::new(Arc::new(ChainSpec::default())),
             &TreeConfig::default(),
             PrecompileCacheMap::default(),
         );
 
-        let parent_hash = B256::from([1u8; 32]);
-        let block_hash = B256::from([10u8; 32]);
+        let parent_hash = B256::repeat_byte(1u8);
+        let block_hash = B256::repeat_byte(10u8);
         let block_with_parent = BlockWithParent {
             block: BlockNumHash { hash: block_hash, number: 1 },
             parent: parent_hash,
@@ -1336,7 +1049,7 @@ mod tests {
 
     #[test]
     fn on_inserted_executed_block_skips_on_parent_mismatch() {
-        let payload_processor = PayloadProcessorInner::new(
+        let payload_processor = PayloadProcessor::new(
             reth_tasks::Runtime::test(),
             EthEvmConfig::new(Arc::new(ChainSpec::default())),
             &TreeConfig::default(),
@@ -1344,14 +1057,14 @@ mod tests {
         );
 
         // Setup: populate cache with block 1
-        let block1_hash = B256::from([1u8; 32]);
+        let block1_hash = B256::repeat_byte(1u8);
         payload_processor
             .execution_cache
             .update_with_guard(|slot| *slot = Some(make_saved_cache(block1_hash)));
 
         // Try to insert block 3 with wrong parent (should skip and keep block 1's cache)
-        let wrong_parent = B256::from([99u8; 32]);
-        let block3_hash = B256::from([3u8; 32]);
+        let wrong_parent = B256::repeat_byte(99u8);
+        let block3_hash = B256::repeat_byte(3u8);
         let block_with_parent = BlockWithParent {
             block: BlockNumHash { hash: block3_hash, number: 3 },
             parent: wrong_parent,
@@ -1371,19 +1084,19 @@ mod tests {
 
     #[test]
     fn on_inserted_executed_block_does_not_mutate_checked_out_parent_cache() {
-        let payload_processor = PayloadProcessorInner::new(
+        let payload_processor = PayloadProcessor::new(
             reth_tasks::Runtime::test(),
             EthEvmConfig::new(Arc::new(ChainSpec::default())),
             &TreeConfig::default(),
             PrecompileCacheMap::default(),
         );
 
-        let parent_hash = B256::from([1u8; 32]);
+        let parent_hash = B256::repeat_byte(1u8);
         payload_processor
             .execution_cache
             .update_with_guard(|slot| *slot = Some(make_saved_cache(parent_hash)));
 
-        // Checking out the cache bumps its usage_guard refcount, marking the slot as in-use.
+        // Checking out the cache bumps its `ExecutionCache` refcount, marking the slot as in-use.
         // The returned SavedCache shares the same underlying ExecutionCache Arc as the slot,
         // so any writes through the slot are observable here
         let checked_out = payload_processor
@@ -1400,7 +1113,7 @@ mod tests {
                     nonce: 7,
                     code_hash: KECCAK_EMPTY,
                     code: None,
-                    account_id: None,
+                    ..Default::default()
                 },
             )
             .build();
@@ -1408,7 +1121,7 @@ mod tests {
         // Make parent match the cached slot so we bypass the parent-mismatch guard and exercise
         // the in-use guard specifically.
         let block_with_parent = BlockWithParent {
-            block: BlockNumHash { hash: B256::from([2u8; 32]), number: 2 },
+            block: BlockNumHash { hash: B256::repeat_byte(2u8), number: 2 },
             parent: parent_hash,
         };
 
@@ -1428,154 +1141,13 @@ mod tests {
         );
     }
 
-    fn create_mock_state_updates(num_accounts: usize, updates_per_account: usize) -> Vec<EvmState> {
-        let mut rng = generators::rng();
-        let all_addresses: Vec<Address> = (0..num_accounts).map(|_| rng.random()).collect();
-        let mut updates = Vec::with_capacity(updates_per_account);
-
-        for _ in 0..updates_per_account {
-            let num_accounts_in_update = rng.random_range(1..=num_accounts);
-            let mut state_update = EvmState::default();
-
-            let selected_addresses = &all_addresses[0..num_accounts_in_update];
-
-            for &address in selected_addresses {
-                let mut storage = HashMap::default();
-                if rng.random_bool(0.7) {
-                    for _ in 0..rng.random_range(1..10) {
-                        let slot = U256::from(rng.random::<u64>());
-                        storage.insert(
-                            slot,
-                            EvmStorageSlot::new_changed(
-                                U256::ZERO,
-                                U256::from(rng.random::<u64>()),
-                                TransactionId::ZERO,
-                            ),
-                        );
-                    }
-                }
-
-                let mut account = revm_state::Account::default();
-                account.info = AccountInfo {
-                    balance: U256::from(rng.random::<u64>()),
-                    nonce: rng.random::<u64>(),
-                    code_hash: KECCAK_EMPTY,
-                    code: Some(Default::default()),
-                    account_id: None,
-                };
-                account.storage = storage;
-                account.status = AccountStatus::Touched;
-                account.transaction_id = TransactionId::ZERO;
-
-                state_update.insert(address, account);
-            }
-
-            updates.push(state_update);
-        }
-
-        updates
-    }
-
-    #[test]
-    fn test_state_root() {
-        reth_tracing::init_test_tracing();
-
-        let factory = create_test_provider_factory_with_chain_spec(Arc::new(ChainSpec::default()));
-        let genesis_hash = init_genesis(&factory).unwrap();
-
-        let state_updates = create_mock_state_updates(10, 10);
-        let mut hashed_state = HashedPostState::default();
-        let mut accumulated_state: HashMap<Address, (Account, HashMap<B256, U256>)> =
-            HashMap::default();
-
-        {
-            let provider_rw = factory.provider_rw().expect("failed to get provider");
-
-            for update in &state_updates {
-                let account_updates = update.iter().map(|(address, account)| {
-                    (*address, Some(Account::from_revm_account(account)))
-                });
-                provider_rw
-                    .insert_account_for_hashing(account_updates)
-                    .expect("failed to insert accounts");
-
-                let storage_updates = update.iter().map(|(address, account)| {
-                    let storage_entries = account.storage.iter().map(|(slot, value)| {
-                        StorageEntry { key: B256::from(*slot), value: value.present_value }
-                    });
-                    (*address, storage_entries)
-                });
-                provider_rw
-                    .insert_storage_for_hashing(storage_updates)
-                    .expect("failed to insert storage");
-            }
-            provider_rw.commit().expect("failed to commit changes");
-        }
-
-        for update in &state_updates {
-            hashed_state.extend(evm_state_to_hashed_post_state(update.clone()));
-
-            for (address, account) in update {
-                let storage: HashMap<B256, U256> = account
-                    .storage
-                    .iter()
-                    .map(|(k, v)| (B256::from(*k), v.present_value))
-                    .collect();
-
-                let entry = accumulated_state.entry(*address).or_default();
-                entry.0 = Account::from_revm_account(account);
-                entry.1.extend(storage);
-            }
-        }
-
-        let payload_processor = PayloadProcessor::new(
-            reth_tasks::Runtime::test(),
-            EthEvmConfig::new(factory.chain_spec()),
-            &TreeConfig::default(),
-            PrecompileCacheMap::default(),
-        );
-
-        let provider_factory = BlockchainProvider::new(factory).unwrap();
-
-        let mut handle = payload_processor.spawn(
-            ExecutionEnv::test_default(),
-            (
-                Vec::<Result<Recovered<TransactionSigned>, core::convert::Infallible>>::new(),
-                std::convert::identity,
-            ),
-            StateProviderBuilder::new(provider_factory.clone(), genesis_hash, None),
-            OverlayStateProviderFactory::new(
-                provider_factory,
-                OverlayBuilder::<EthPrimitives>::new(genesis_hash, ChangesetCache::new()),
-            ),
-            &TreeConfig::default(),
-            false,
-            None,
-        );
-
-        let mut state_hook = handle.state_hook().expect("state hook is None");
-
-        for update in state_updates {
-            state_hook.on_state(&update);
-        }
-        drop(state_hook);
-
-        let root_from_task = handle.state_root().expect("task failed").state_root;
-        let root_from_regular = state_root(accumulated_state);
-
-        assert_eq!(
-            root_from_task, root_from_regular,
-            "State root mismatch: task={root_from_task}, base={root_from_regular}"
-        );
-    }
-
     /// Tests the full prewarm lifecycle for a fork block:
     ///
     /// 1. Cache is at canonical block 4.
     /// 2. Fork block (parent = block 2) checks out the cache via `get_cache_for`, simulating what
     ///    `PrewarmCacheTask` does when it receives a `SavedCache`.
     /// 3. Prewarm populates the shared cache with fork-specific state.
-    /// 4. While the prewarm clone is alive, the cache is unavailable (`usage_guard` > 1).
+    /// 4. While the prewarm clone is alive, the cache is unavailable (`usage_count` > 1).
     /// 5. Prewarm drops without calling `save_cache` (fork block was invalid).
     /// 6. Canonical block 5 (parent = block 4) must get a cache with correct hash and no stale fork
     ///    data.
@@ -1584,12 +1156,12 @@ mod tests {
         let execution_cache = PayloadExecutionCache::default();
 
         // Canonical chain at block 4.
-        let block4_hash = B256::from([4u8; 32]);
+        let block4_hash = B256::repeat_byte(4u8);
         execution_cache.update_with_guard(|slot| *slot = Some(make_saved_cache(block4_hash)));
 
         // Fork block arrives with parent = block 2. Prewarm task checks out the cache.
         // This simulates PrewarmCacheTask receiving a SavedCache clone from get_cache_for.
-        let fork_parent = B256::from([2u8; 32]);
+        let fork_parent = B256::repeat_byte(2u8);
         let prewarm_cache = execution_cache.get_cache_for(fork_parent);
         assert!(prewarm_cache.is_some(), "prewarm should obtain cache for fork block");
         let prewarm_cache = prewarm_cache.unwrap();
@@ -1597,11 +1169,11 @@ mod tests {
 
         // Prewarm populates cache with fork-specific state (ancestor data for block 2).
         // Since ExecutionCache uses Arc<Inner>, this data is shared with the stored original.
-        let fork_addr = Address::from([0xBB; 20]);
-        let fork_key = B256::from([0xCC; 32]);
+        let fork_addr = Address::repeat_byte(0xBB);
+        let fork_key = B256::repeat_byte(0xCC);
         prewarm_cache.cache().insert_storage(fork_addr, fork_key, Some(U256::from(999)));
 
-        // While prewarm holds the clone, the usage_guard count > 1 → cache is in use.
+        // While prewarm holds the clone, the cache handle count > 1 so the cache is in use.
         let during_prewarm = execution_cache.get_cache_for(block4_hash);
         assert!(
             during_prewarm.is_none(),
@@ -1624,5 +1196,119 @@ mod tests {
             block4_hash,
             "cache must carry the canonical parent hash, not the fork parent"
         );
+    }
+
+    #[test]
+    fn transaction_conversion_has_child_spans() {
+        // Worker threads use the global subscriber. Isolate it from other tests and run each
+        // filter level in a fresh process so filtered child spans also exercise context fallback.
+        const LEVEL_ENV: &str = "RETH_TEST_CONVERSION_SPAN_LEVEL";
+        let Ok(level) = std::env::var(LEVEL_ENV) else {
+            for level in ["trace", "debug", "info"] {
+                let output = Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "tree::payload_processor::tests::transaction_conversion_has_child_spans",
+                        "--nocapture",
+                    ])
+                    .env(LEVEL_ENV, level)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{level}: {}\n{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr),
+                );
+            }
+            return;
+        };
+        let level = level.parse::<LevelFilter>().unwrap();
+        tracing::subscriber::set_global_default(tracing_subscriber::registry().with(level))
+            .unwrap();
+        let processor = test_processor();
+
+        // Exercise both sides of the sequential cutoff and the first parallel window, as well
+        // as randomly sized blocks. BAL execution bypasses the sequential prefetch/windowing.
+        for count in [0, 1, 29, 30, 68, 69] {
+            for bal in [false, true] {
+                assert_conversion_spans(&processor, count, bal, level);
+            }
+        }
+        TestRunner::new(Config::with_cases(32))
+            .run(&(0..200usize, any::<bool>()), |(count, bal)| {
+                assert_conversion_spans(&processor, count, bal, level);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn assert_conversion_spans(
+        processor: &PayloadProcessor<EthEvmConfig>,
+        count: usize,
+        bal: bool,
+        level: LevelFilter,
+    ) {
+        let request = tracing::info_span!(parent: None, "request");
+        let _entered = request.enter();
+        // Retain the spans so registry IDs cannot be recycled between conversions.
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let converted = observed.clone();
+        let (_, receiver) = processor.spawn_tx_iterator(
+            ((0..count).collect::<Vec<_>>(), move |idx| {
+                converted.lock().unwrap().push((idx, Span::current()));
+                Ok::<_, std::io::Error>(converted_tx())
+            }),
+            count,
+            bal,
+            false,
+        );
+        let mut indices = Vec::new();
+        loop {
+            match receiver.recv_timeout(std::time::Duration::from_secs(10)) {
+                Ok((idx, tx)) => {
+                    assert!(tx.is_ok());
+                    indices.push(idx);
+                }
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                Err(err) => panic!("conversion did not terminate: {err}"),
+            }
+        }
+        if bal {
+            indices.sort_unstable();
+        }
+        assert_eq!(indices, (0..count).collect::<Vec<_>>());
+        let observed = observed.lock().unwrap();
+        assert_eq!(observed.len(), count);
+        let mut transaction_ids = HashSet::new();
+        for (idx, span) in observed.iter() {
+            let scope = span
+                .with_subscriber(|(id, dispatch)| {
+                    dispatch
+                        .downcast_ref::<Registry>()
+                        .unwrap()
+                        .span(id)
+                        .unwrap()
+                        .scope()
+                        .from_root()
+                        .map(|span| (span.id(), span.name()))
+                        .collect::<Vec<_>>()
+                })
+                .expect("conversion lost its request context");
+            assert_eq!(Some(scope[0].0.clone()), request.id());
+            let mut expected = vec!["request"];
+            if level >= LevelFilter::DEBUG {
+                expected.push("spawn_tx_iterator");
+                expected.push("tx_iterator");
+                if count >= 30 && (bal || *idx >= 4) {
+                    expected.push("convert_transactions");
+                }
+            }
+            if level == LevelFilter::TRACE {
+                expected.push("convert_transaction");
+                assert!(transaction_ids.insert(span.id().unwrap()), "reused a transaction span");
+            }
+            assert_eq!(scope.iter().map(|(_, name)| *name).collect::<Vec<_>>(), expected);
+        }
     }
 }

@@ -1,4 +1,4 @@
-# Documentation and mdbook related jobs.
+# Documentation jobs.
 
 name: book
 
@@ -16,13 +16,23 @@ jobs:
   build:
     runs-on: ${{ github.repository == 'paradigmxyz/reth' && 'depot-ubuntu-latest-8' || 'ubuntu-latest' }}
     permissions:
+      id-token: write
       contents: read
     timeout-minutes: 90
+    env:
+      # Include the system trust store containing Aegis's CA for Bun and Node.
+      NODE_EXTRA_CA_CERTS: /etc/ssl/certs/ca-certificates.crt
+      # Read by build-cargo-docs.sh, which `bun run build` also invokes.
+      RUST_NIGHTLY: nightly-2026-10-22
     steps:
+      - name: Secure runner
+        uses: tempoxyz/gh-actions/actions/secure-runner@d5402286a7abdfb7232173b3228d56473feb8a66 # 2026-09-29T02-04-45Z-d5402286
       - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - run: .github/scripts/install_llvm.sh ubuntu
 
       - name: Install bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
@@ -34,10 +44,12 @@ jobs:
         run: |
           cd docs/vocs/
           bun i
-          npx playwright install --with-deps chromium
+          npx playwright@1.64.1 install --with-deps chromium
 
       - name: Install Rust nightly
-        uses: dtolnay/rust-toolchain@nightly
+        uses: tempoxyz/gh-actions/vendor/dtolnay/rust-toolchain@d5402286a7abdfb7232173b3228d56473feb8a66 # 2026-09-29T02-04-45Z-d5402286
+        with:
+          toolchain: ${{ env.RUST_NIGHTLY }}
 
       - name: Build docs
         run: cd docs/vocs && bash scripts/build-cargo-docs.sh
@@ -50,6 +62,10 @@ jobs:
           test -f docs/dist/public/sdk/index.html
           test -f docs/dist/public/logo.png
           test -f docs/dist/public/reth-prod.png
+          test -f docs/dist/public/docs/index.html
+          test -f docs/dist/public/docs/reth/index.html
+          test -d docs/dist/public/docs/static.files
+          grep -q 'content="rustdoc"' docs/dist/public/docs/index.html
           echo "Vocs Build Complete"
 
       - name: Setup Pages
@@ -80,4 +96,4 @@ jobs:
     steps:
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@cd2ce8fcbc39b97be8ca5fce6e763baed58fa128 # v5.0.0
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

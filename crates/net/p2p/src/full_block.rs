@@ -9,15 +9,14 @@ use crate::{
     BlockClient,
 };
 use alloy_consensus::BlockHeader;
-use alloy_primitives::{keccak256, Bytes, Sealable, Sealed, B256};
+use alloy_eip7928::bal::RawBal;
+use alloy_primitives::{Bytes, Sealable, B256};
 use core::marker::PhantomData;
 use futures::FutureExt;
 use reth_consensus::Consensus;
-use reth_eth_wire_types::{
-    BlockAccessLists, EthNetworkPrimitives, HeadersDirection, NetworkPrimitives,
-};
+use reth_eth_wire_types::{BlockAccessLists, EthNetworkPrimitives, NetworkPrimitives};
 use reth_network_peers::{PeerId, WithPeerId};
-use reth_primitives_traits::{Block, SealedBlock, SealedHeader};
+use reth_primitives_traits::{Block, SealedBlock, SealedBlockWith, SealedHeader};
 use std::{
     cmp::Reverse,
     collections::{HashMap, VecDeque},
@@ -30,63 +29,8 @@ use std::{
 };
 use tracing::{debug, trace};
 
-/// A sealed block with associated data.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SealedBlockWith<B: Block, T = Option<Sealed<Bytes>>> {
-    block: SealedBlock<B>,
-    data: T,
-}
-
-/// Raw block access-list RLP bytes sealed by `header.block_access_list_hash`.
-pub type SealedBlockAccessList = Sealed<Bytes>;
-
-/// A sealed block with optional validated block access-list data.
-pub type SealedBlockWithAccessList<B> = SealedBlockWith<B, Option<SealedBlockAccessList>>;
-
-impl<B: Block, T> SealedBlockWith<B, T> {
-    /// Creates a sealed block with associated data.
-    pub const fn new(block: SealedBlock<B>, data: T) -> Self {
-        Self { block, data }
-    }
-
-    /// Returns the sealed block.
-    pub const fn block(&self) -> &SealedBlock<B> {
-        &self.block
-    }
-
-    /// Returns the associated data.
-    pub const fn data(&self) -> &T {
-        &self.data
-    }
-
-    /// Consumes the wrapper and returns its parts.
-    pub fn into_parts(self) -> (SealedBlock<B>, T) {
-        (self.block, self.data)
-    }
-}
-
-impl<B: Block> SealedBlockWithAccessList<B> {
-    /// Creates a full block response without block access-list data.
-    pub const fn from_block(block: SealedBlock<B>) -> Self {
-        Self::new(block, None)
-    }
-
-    /// Returns the optional raw block access-list data, sealed by its hash.
-    pub const fn access_list(&self) -> Option<&SealedBlockAccessList> {
-        self.data.as_ref()
-    }
-
-    /// Returns the optional raw block access-list data, sealed by its hash.
-    pub const fn access_lists(&self) -> Option<&SealedBlockAccessList> {
-        self.data.as_ref()
-    }
-}
-
-impl<B: Block> From<SealedBlock<B>> for SealedBlockWith<B> {
-    fn from(block: SealedBlock<B>) -> Self {
-        Self::new(block, None)
-    }
-}
+/// A sealed block with optional validated raw block access-list data.
+pub type SealedBlockWithAccessList<B> = SealedBlockWith<B, Option<RawBal>>;
 
 /// A Client that can fetch full blocks from the network.
 #[derive(Debug, Clone)]
@@ -133,8 +77,8 @@ where
     /// Note: this future is cancel safe.
     ///
     /// Caution: This does no validation of body (transactions) responses but guarantees that
-    /// the starting [`SealedHeader`] matches the requested hash, and that the number of headers and
-    /// bodies received matches the requested limit.
+    /// the headers form a valid range starting at the requested hash, and that the number of
+    /// headers and bodies received matches the requested limit.
     ///
     /// The returned future yields bodies in falling order, i.e. with descending block numbers.
     pub fn get_full_block_range(
@@ -445,9 +389,9 @@ where
                 match access_lists.0.len() {
                     0 => self.bal_request_state = BalRequestState::Ready(None),
                     1 => {
-                        let access_list = access_lists.0.into_iter().next().expect("len checked");
+                        let bal = access_lists.0.into_iter().next().expect("len checked");
                         self.bal_request_state =
-                            BalRequestState::Ready(Some(WithPeerId::new(peer, access_list)));
+                            BalRequestState::Ready(Some(WithPeerId::new(peer, bal)));
                     }
                     received => {
                         debug!(
@@ -482,18 +426,17 @@ where
     /// response from racing a still-pending BAL response and incorrectly dropping available BAL
     /// data.
     fn take_block_and_access_lists(&mut self) -> Option<SealedBlockWithAccessList<Client::Block>> {
-        let BalRequestState::Ready(access_list) = &mut self.bal_request_state else { return None };
+        let BalRequestState::Ready(bal) = &mut self.bal_request_state else { return None };
         let block = self.block_result.take()?;
-        let access_list = access_list.take().and_then(|access_list| {
-            match seal_block_access_list_for_block(&block, access_list) {
-                Ok(access_list) => access_list,
+        let raw_bal =
+            bal.take().and_then(|bal| match seal_block_access_list_for_block(&block, bal) {
+                Ok(raw_bal) => raw_bal,
                 Err(peer) => {
                     self.block.client.report_bad_message(peer);
                     None
                 }
-            }
-        });
-        Some(SealedBlockWith::new(block, access_list))
+            });
+        Some(SealedBlockWith::new(block, raw_bal))
     }
 }
 
@@ -570,6 +513,16 @@ where
     Client: BlockClient<Header: Debug + BlockHeader + Sealable + Clone + Hash + Eq>
         + BlockAccessListsClient,
 {
+    /// Returns the block hash the requested range starts at (inclusive).
+    pub const fn start_hash(&self) -> B256 {
+        self.blocks.start_hash()
+    }
+
+    /// Returns the number of requested blocks.
+    pub const fn count(&self) -> u64 {
+        self.blocks.count()
+    }
+
     fn start_access_lists_request_if_possible(&mut self) {
         let requirement = match &self.access_lists {
             OptionalBlockAccessListsState::WaitingForBlocks { requirement } => *requirement,
@@ -876,6 +829,7 @@ where
                 if let Err(err) = self.consensus.validate_header_range(&headers_rising) {
                     debug!(target: "downloaders", %err, ?self.start_hash, "Received bad header response");
                     self.client.report_bad_message(peer);
+                    return
                 }
 
                 // get the bodies request so it can be polled later
@@ -947,11 +901,9 @@ where
 
                     if this.headers.is_none() {
                         // did not receive a correct response yet, retry
-                        this.request.headers = Some(this.client.get_headers(HeadersRequest {
-                            start: this.start_hash.into(),
-                            limit: this.count,
-                            direction: HeadersDirection::Falling,
-                        }));
+                        this.request.headers = Some(this.client.get_headers(
+                            HeadersRequest::falling(this.start_hash.into(), this.count),
+                        ));
                     }
                 }
                 // This branch handles block body responses from peers - it first inserts the
@@ -1153,6 +1105,22 @@ where
     type Block = Net::Block;
 }
 
+impl<Net> BlockAccessListsClient for NoopFullBlockClient<Net>
+where
+    Net: NetworkPrimitives,
+{
+    type Output = futures::future::Ready<PeerRequestResult<BlockAccessLists>>;
+
+    fn get_block_access_lists_with_priority_and_requirement(
+        &self,
+        _hashes: Vec<B256>,
+        _priority: Priority,
+        _requirement: BalRequirement,
+    ) -> Self::Output {
+        futures::future::ready(Ok(WithPeerId::new(PeerId::random(), BlockAccessLists::default())))
+    }
+}
+
 impl<Net> Default for NoopFullBlockClient<Net> {
     fn default() -> Self {
         Self(PhantomData::<Net>)
@@ -1166,25 +1134,24 @@ impl<Net> Default for NoopFullBlockClient<Net> {
 /// reported as a bad message.
 fn seal_block_access_list_for_block<B: Block>(
     block: &SealedBlock<B>,
-    access_list: WithPeerId<Option<Bytes>>,
-) -> Result<Option<Sealed<Bytes>>, PeerId> {
+    bal: WithPeerId<Option<Bytes>>,
+) -> Result<Option<RawBal>, PeerId> {
     let Some(expected) = block.header().block_access_list_hash() else { return Ok(None) };
 
-    let (peer, access_list) = access_list.split();
-    let Some(access_list) = access_list else { return Ok(None) };
-    let computed = keccak256(access_list.as_ref());
-    if computed == expected {
-        return Ok(Some(Sealed::new_unchecked(access_list, expected)))
-    }
-
-    debug!(
-        target: "downloaders",
-        block_hash = ?block.hash(),
-        ?computed,
-        ?expected,
-        "Received block access list with wrong hash",
-    );
-    Err(peer)
+    let (peer, bal) = bal.split();
+    let Some(bal) = bal else { return Ok(None) };
+    let raw_bal = RawBal::new(bal);
+    raw_bal.ensure_hash(expected).map_err(|error| {
+        debug!(
+            target: "downloaders",
+            block_hash = ?block.hash(),
+            computed = ?error.computed,
+            expected = ?error.expected,
+            "Received block access list with wrong hash",
+        );
+        peer
+    })?;
+    Ok(Some(raw_bal))
 }
 
 /// Wraps a block range with validated block access-list entries.
@@ -1224,15 +1191,15 @@ where
     let mut response = Vec::with_capacity(expected);
 
     for block in blocks.by_ref() {
-        let Some(access_list) = access_lists.next() else {
+        let Some(bal) = access_lists.next() else {
             // Short BAL responses are valid; the current block and all remaining blocks are
             // returned without access-list data below.
             response.push(SealedBlockWith::from_block(block));
             break
         };
 
-        match seal_block_access_list_for_block(&block, WithPeerId::new(peer, access_list)) {
-            Ok(access_list) => response.push(SealedBlockWith::new(block, access_list)),
+        match seal_block_access_list_for_block(&block, WithPeerId::new(peer, bal)) {
+            Ok(raw_bal) => response.push(SealedBlockWith::new(block, raw_bal)),
             Err(peer) => {
                 // A hash mismatch means this BAL entry is not for the current block. Stop matching
                 // later positional entries and return the rest of the range without BAL data.
@@ -1267,23 +1234,16 @@ mod tests {
     const EMPTY_LIST_CODE: u8 = 0xc0;
     use tokio::time::{timeout, Duration};
 
-    fn sealed_access_list(access_list: Bytes) -> Sealed<Bytes> {
-        let hash = keccak256(access_list.as_ref());
-        Sealed::new_unchecked(access_list, hash)
-    }
-
-    fn sealed_header_with_access_list_hash(access_list: &Bytes) -> SealedHeader {
-        let header = Header {
-            block_access_list_hash: Some(keccak256(access_list.as_ref())),
-            ..Default::default()
-        };
+    fn sealed_header_with_access_list_hash(bal: &Bytes) -> SealedHeader {
+        let header =
+            Header { block_access_list_hash: Some(keccak256(bal.as_ref())), ..Default::default() };
         SealedHeader::seal_slow(header)
     }
 
     fn range_access_lists<B: Block>(
         blocks: &[SealedBlockWithAccessList<B>],
-    ) -> Vec<Option<Sealed<Bytes>>> {
-        blocks.iter().map(|block| block.access_list().cloned()).collect()
+    ) -> Vec<Option<RawBal>> {
+        blocks.iter().map(|block| block.data().clone()).collect()
     }
 
     #[tokio::test]
@@ -1315,18 +1275,18 @@ mod tests {
     async fn download_single_full_block_with_access_lists() {
         let client = FullBlockWithAccessListsClient::default();
         let body = BlockBody::default();
-        let access_list = Bytes::from_static(&[EMPTY_LIST_CODE]);
-        let header = sealed_header_with_access_list_hash(&access_list);
-        client.insert(header.clone(), body.clone(), access_list.clone());
+        let bal = Bytes::from_static(&[EMPTY_LIST_CODE]);
+        let header = sealed_header_with_access_list_hash(&bal);
+        client.insert(header.clone(), body.clone(), bal.clone());
 
         let request_count = Arc::clone(&client.access_list_requests);
         let client = FullBlockClient::test_client(client);
 
         let received = client.get_full_block_with_access_lists(header.hash()).await;
-        let expected_access_list = sealed_access_list(access_list);
+        let expected_raw_bal = RawBal::from(bal);
 
         assert_eq!(received.block(), &SealedBlock::from_sealed_parts(header, body));
-        assert_eq!(received.access_list(), Some(&expected_access_list));
+        assert_eq!(received.data().as_ref(), Some(&expected_raw_bal));
         assert_eq!(request_count.load(Ordering::SeqCst), 1);
     }
 
@@ -1334,9 +1294,9 @@ mod tests {
     async fn download_single_full_block_with_access_lists_uses_requested_requirement() {
         let client = FullBlockWithAccessListsClient::default();
         let body = BlockBody::default();
-        let access_list = Bytes::from_static(&[EMPTY_LIST_CODE]);
-        let header = sealed_header_with_access_list_hash(&access_list);
-        client.insert(header.clone(), body.clone(), access_list.clone());
+        let bal = Bytes::from_static(&[EMPTY_LIST_CODE]);
+        let header = sealed_header_with_access_list_hash(&bal);
+        client.insert(header.clone(), body.clone(), bal.clone());
 
         let requirement = Arc::clone(&client.last_access_list_requirement);
         let client = FullBlockClient::test_client(client);
@@ -1348,9 +1308,9 @@ mod tests {
             )
             .await;
 
-        let expected_access_list = sealed_access_list(access_list);
+        let expected_raw_bal = RawBal::from(bal);
         assert_eq!(received.block(), &SealedBlock::from_sealed_parts(header, body));
-        assert_eq!(received.access_list(), Some(&expected_access_list));
+        assert_eq!(received.data().as_ref(), Some(&expected_raw_bal));
         assert_eq!(*requirement.lock(), Some(BalRequirement::Mandatory));
     }
 
@@ -1360,9 +1320,9 @@ mod tests {
         client.set_access_list_pending_polls(1);
 
         let body = BlockBody::default();
-        let access_list = Bytes::from_static(&[EMPTY_LIST_CODE]);
-        let header = sealed_header_with_access_list_hash(&access_list);
-        client.insert(header.clone(), body.clone(), access_list.clone());
+        let bal = Bytes::from_static(&[EMPTY_LIST_CODE]);
+        let header = sealed_header_with_access_list_hash(&bal);
+        client.insert(header.clone(), body.clone(), bal.clone());
 
         let request_count = Arc::clone(&client.access_list_requests);
         let client = FullBlockClient::test_client(client);
@@ -1372,9 +1332,9 @@ mod tests {
                 .await
                 .expect("access list request should complete");
 
-        let expected_access_list = sealed_access_list(access_list);
+        let expected_raw_bal = RawBal::from(bal);
         assert_eq!(received.block(), &SealedBlock::from_sealed_parts(header, body));
-        assert_eq!(received.access_list(), Some(&expected_access_list));
+        assert_eq!(received.data().as_ref(), Some(&expected_raw_bal));
         assert_eq!(request_count.load(Ordering::SeqCst), 1);
     }
 
@@ -1382,10 +1342,10 @@ mod tests {
     async fn download_single_full_block_with_access_lists_rejects_wrong_hash() {
         let client = FullBlockWithAccessListsClient::default();
         let body = BlockBody::default();
-        let expected_access_list = Bytes::from_static(&[EMPTY_LIST_CODE]);
-        let wrong_access_list = Bytes::from_static(&[0xc1, 0x01]);
-        let header = sealed_header_with_access_list_hash(&expected_access_list);
-        client.insert(header.clone(), body.clone(), wrong_access_list);
+        let expected_bal = Bytes::from_static(&[EMPTY_LIST_CODE]);
+        let wrong_bal = Bytes::from_static(&[0xc1, 0x01]);
+        let header = sealed_header_with_access_list_hash(&expected_bal);
+        client.insert(header.clone(), body.clone(), wrong_bal);
 
         let bad_messages = Arc::clone(&client.bad_messages);
         let client = FullBlockClient::test_client(client);
@@ -1396,7 +1356,7 @@ mod tests {
                 .expect("block request should complete without access lists");
 
         assert_eq!(received.block(), &SealedBlock::from_sealed_parts(header, body));
-        assert!(received.access_list().is_none());
+        assert!(received.data().is_none());
         assert_eq!(bad_messages.load(Ordering::SeqCst), 1);
     }
 
@@ -1404,8 +1364,8 @@ mod tests {
     async fn download_single_full_block_with_access_lists_treats_none_as_unavailable() {
         let client = FullBlockWithAccessListsClient::default();
         let body = BlockBody::default();
-        let expected_access_list = Bytes::from_static(&[0xc1, 0x01]);
-        let header = sealed_header_with_access_list_hash(&expected_access_list);
+        let expected_bal = Bytes::from_static(&[0xc1, 0x01]);
+        let header = sealed_header_with_access_list_hash(&expected_bal);
         client.inner.insert(header.clone(), body.clone());
 
         let bad_messages = Arc::clone(&client.bad_messages);
@@ -1417,7 +1377,7 @@ mod tests {
                 .expect("block request should complete without access lists");
 
         assert_eq!(received.block(), &SealedBlock::from_sealed_parts(header, body));
-        assert!(received.access_list().is_none());
+        assert!(received.data().is_none());
         assert_eq!(bad_messages.load(Ordering::SeqCst), 0);
     }
 
@@ -1425,10 +1385,10 @@ mod tests {
     async fn download_single_full_block_with_access_lists_rejects_wrong_empty_list() {
         let client = FullBlockWithAccessListsClient::default();
         let body = BlockBody::default();
-        let expected_access_list = Bytes::from_static(&[0xc1, 0x01]);
-        let wrong_empty_access_list = Bytes::from_static(&[EMPTY_LIST_CODE]);
-        let header = sealed_header_with_access_list_hash(&expected_access_list);
-        client.insert(header.clone(), body.clone(), wrong_empty_access_list);
+        let expected_bal = Bytes::from_static(&[0xc1, 0x01]);
+        let wrong_empty_bal = Bytes::from_static(&[EMPTY_LIST_CODE]);
+        let header = sealed_header_with_access_list_hash(&expected_bal);
+        client.insert(header.clone(), body.clone(), wrong_empty_bal);
 
         let bad_messages = Arc::clone(&client.bad_messages);
         let client = FullBlockClient::test_client(client);
@@ -1439,7 +1399,7 @@ mod tests {
                 .expect("block request should complete without access lists");
 
         assert_eq!(received.block(), &SealedBlock::from_sealed_parts(header, body));
-        assert!(received.access_list().is_none());
+        assert!(received.data().is_none());
         assert_eq!(bad_messages.load(Ordering::SeqCst), 1);
     }
 
@@ -1449,9 +1409,9 @@ mod tests {
         client.empty_first_response.store(true, Ordering::SeqCst);
 
         let body = BlockBody::default();
-        let access_list = Bytes::from_static(&[EMPTY_LIST_CODE]);
-        let header = sealed_header_with_access_list_hash(&access_list);
-        client.insert(header.clone(), body.clone(), access_list.clone());
+        let bal = Bytes::from_static(&[EMPTY_LIST_CODE]);
+        let header = sealed_header_with_access_list_hash(&bal);
+        client.insert(header.clone(), body.clone(), bal.clone());
 
         let request_count = Arc::clone(&client.access_list_requests);
         let bad_messages = Arc::clone(&client.bad_messages);
@@ -1463,7 +1423,7 @@ mod tests {
                 .expect("block request should complete without access lists");
 
         assert_eq!(received.block(), &SealedBlock::from_sealed_parts(header, body));
-        assert!(received.access_list().is_none());
+        assert!(received.data().is_none());
         assert_eq!(request_count.load(Ordering::SeqCst), 1);
         assert_eq!(bad_messages.load(Ordering::SeqCst), 0);
     }
@@ -1474,9 +1434,9 @@ mod tests {
         client.set_access_lists_unsupported(true);
 
         let body = BlockBody::default();
-        let access_list = Bytes::from_static(&[EMPTY_LIST_CODE]);
-        let header = sealed_header_with_access_list_hash(&access_list);
-        client.insert(header.clone(), body.clone(), access_list);
+        let bal = Bytes::from_static(&[EMPTY_LIST_CODE]);
+        let header = sealed_header_with_access_list_hash(&bal);
+        client.insert(header.clone(), body.clone(), bal);
 
         let request_count = Arc::clone(&client.access_list_requests);
         let requirement = Arc::clone(&client.last_access_list_requirement);
@@ -1488,7 +1448,7 @@ mod tests {
                 .expect("block request should complete without access lists");
 
         assert_eq!(received.block(), &SealedBlock::from_sealed_parts(header, body));
-        assert!(received.access_list().is_none());
+        assert!(received.data().is_none());
         assert_eq!(request_count.load(Ordering::SeqCst), 1);
         assert_eq!(
             *requirement.lock(),
@@ -1550,9 +1510,9 @@ mod tests {
     }
 
     impl FullBlockWithAccessListsClient {
-        fn insert(&self, header: SealedHeader, body: BlockBody, access_list: Bytes) {
+        fn insert(&self, header: SealedHeader, body: BlockBody, bal: Bytes) {
             self.inner.insert(header.clone(), body);
-            self.access_lists.lock().insert(header.hash(), access_list);
+            self.access_lists.lock().insert(header.hash(), bal);
         }
 
         fn set_access_list_soft_limit(&self, limit: usize) {
@@ -1583,12 +1543,12 @@ mod tests {
             let (mut header, hash) = sealed_header.split();
             header.parent_hash = hash;
             header.number += 1;
-            let access_list = Bytes::from(vec![0xc1, block_idx as u8]);
-            header.block_access_list_hash = Some(keccak256(access_list.as_ref()));
+            let bal = Bytes::from(vec![0xc1, block_idx as u8]);
+            header.block_access_list_hash = Some(keccak256(bal.as_ref()));
 
             sealed_header = SealedHeader::seal_slow(header);
 
-            client.insert(sealed_header.clone(), body.clone(), access_list);
+            client.insert(sealed_header.clone(), body.clone(), bal);
         }
 
         (sealed_header, body)
@@ -1839,15 +1799,12 @@ mod tests {
         let blocks = response;
         assert_eq!(blocks.len(), 3);
         let expected = {
-            let access_lists = access_lists.lock();
+            let bals = access_lists.lock();
             blocks
                 .iter()
                 .map(|block| {
-                    let access_list = access_lists
-                        .get(&block.block().hash())
-                        .cloned()
-                        .expect("access list exists");
-                    Some(sealed_access_list(access_list))
+                    let bal = bals.get(&block.block().hash()).cloned().expect("access list exists");
+                    Some(RawBal::from(bal))
                 })
                 .collect::<Vec<_>>()
         };
@@ -1920,7 +1877,7 @@ mod tests {
 
         assert_eq!(blocks.len(), 5);
         let expected = {
-            let access_lists = access_lists.lock();
+            let bals = access_lists.lock();
             blocks
                 .iter()
                 .enumerate()
@@ -1929,11 +1886,8 @@ mod tests {
                         return None
                     }
 
-                    let access_list = access_lists
-                        .get(&block.block().hash())
-                        .cloned()
-                        .expect("access list exists");
-                    Some(sealed_access_list(access_list))
+                    let bal = bals.get(&block.block().hash()).cloned().expect("access list exists");
+                    Some(RawBal::from(bal))
                 })
                 .collect::<Vec<_>>()
         };
@@ -1960,7 +1914,7 @@ mod tests {
 
         assert_eq!(blocks.len(), 3);
         let expected = {
-            let access_lists = access_lists.lock();
+            let bals = access_lists.lock();
             blocks
                 .iter()
                 .map(|block| {
@@ -1968,11 +1922,8 @@ mod tests {
                         return None
                     }
 
-                    let access_list = access_lists
-                        .get(&block.block().hash())
-                        .cloned()
-                        .expect("access list exists");
-                    Some(sealed_access_list(access_list))
+                    let bal = bals.get(&block.block().hash()).cloned().expect("access list exists");
+                    Some(RawBal::from(bal))
                 })
                 .collect::<Vec<_>>()
         };
@@ -2049,7 +2000,7 @@ mod tests {
     async fn download_full_block_range_with_access_lists_preserves_valid_prefix_until_wrong_hash() {
         let client = FullBlockWithAccessListsClient::default();
         let (header, _) = insert_headers_with_access_lists_into_client(&client, 0..3);
-        let first_access_list =
+        let first_bal =
             client.access_lists.lock().get(&header.hash()).cloned().expect("access list exists");
         let second_hash = header.parent_hash;
         client.access_lists.lock().insert(second_hash, Bytes::from_static(&[0xc1, 0x7f]));
@@ -2066,30 +2017,28 @@ mod tests {
 
         assert_eq!(blocks.len(), 3);
         assert_eq!(blocks[1].block().hash(), second_hash);
-        assert_eq!(
-            range_access_lists(&blocks),
-            vec![Some(sealed_access_list(first_access_list)), None, None]
-        );
+        assert_eq!(range_access_lists(&blocks), vec![Some(RawBal::from(first_bal)), None, None]);
         assert_eq!(bad_messages.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
-    async fn download_full_block_range_with_invalid_header() {
+    async fn download_full_block_range_rejects_invalid_headers() {
         let client = TestFullBlockClient::default();
-        let range_length: usize = 3;
-        let (header, _) = insert_headers_into_client(&client, 0..range_length);
+        let (header, _) = insert_headers_into_client(&client, 0..3);
+        let consensus = reth_consensus::test_utils::TestConsensus::default();
+        consensus.set_fail_validation(true);
+        let client = FullBlockClient::new(client, Arc::new(consensus));
+        let mut request = client.get_full_block_range(header.hash(), 3);
+        let headers = client
+            .client
+            .get_headers(HeadersRequest::falling(header.hash().into(), 3))
+            .await
+            .unwrap();
 
-        let test_consensus = reth_consensus::test_utils::TestConsensus::default();
-        test_consensus.set_fail_validation(true);
-        test_consensus.set_fail_body_against_header(false);
-        let client = FullBlockClient::new(client, Arc::new(test_consensus));
+        request.on_headers_response(headers);
 
-        let received = client.get_full_block_range(header.hash(), range_length as u64).await;
-
-        assert_eq!(received.len(), range_length);
-        for (i, block) in received.iter().enumerate() {
-            let expected_number = header.number - i as u64;
-            assert_eq!(block.number, expected_number);
-        }
+        assert!(request.headers.is_none());
+        assert!(request.pending_headers.is_empty());
+        assert!(request.request.bodies.is_none());
     }
 }

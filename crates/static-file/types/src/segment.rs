@@ -430,7 +430,8 @@ impl SegmentHeader {
     ///
     /// For example, if `blocks_per_file` is 500000 and genesis is at block 17000000,
     /// the canonical range is 17000000..=17499999. Adjusting the start preserves that
-    /// end boundary.
+    /// end boundary. The file keeps the name of its fixed range, and its provider indexes it
+    /// by that name.
     pub const fn set_expected_block_start(&mut self, block: BlockNumber) {
         self.expected_block_range =
             SegmentRangeInclusive::new(block, self.expected_block_range.end());

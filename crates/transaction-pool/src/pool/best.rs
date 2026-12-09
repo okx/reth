@@ -44,6 +44,10 @@ impl<T: TransactionOrdering> crate::traits::BestTransactions for BestTransaction
         self.best.no_updates()
     }
 
+    fn allow_updates_out_of_order(&mut self) {
+        self.best.allow_updates_out_of_order()
+    }
+
     fn skip_blobs(&mut self) {
         self.set_skip_blobs(true)
     }
@@ -117,6 +121,8 @@ pub struct BestTransactions<T: TransactionOrdering> {
     pub(crate) last_priority: Option<Priority<T::PriorityValue>>,
     /// Flag to control whether to skip blob transactions (EIP4844).
     pub(crate) skip_blobs: bool,
+    /// Whether live updates can be yielded after a lower-priority transaction.
+    pub(crate) allow_updates_out_of_order: bool,
 }
 
 impl<T: TransactionOrdering> BestTransactions<T> {
@@ -142,7 +148,8 @@ impl<T: TransactionOrdering> BestTransactions<T> {
         loop {
             match self.new_transaction_receiver.as_mut()?.try_recv() {
                 Ok(tx) => {
-                    if let Some(last_priority) = &self.last_priority &&
+                    if !self.allow_updates_out_of_order &&
+                        let Some(last_priority) = &self.last_priority &&
                         &tx.priority > last_priority
                     {
                         // we skip transactions if we already yielded a transaction with lower
@@ -284,6 +291,10 @@ impl<T: TransactionOrdering> crate::traits::BestTransactions for BestTransaction
         self.last_priority.take();
     }
 
+    fn allow_updates_out_of_order(&mut self) {
+        self.allow_updates_out_of_order = true;
+    }
+
     fn skip_blobs(&mut self) {
         self.set_skip_blobs(true);
     }
@@ -359,6 +370,10 @@ where
 
     fn no_updates(&mut self) {
         self.best.no_updates()
+    }
+
+    fn allow_updates_out_of_order(&mut self) {
+        self.best.allow_updates_out_of_order()
     }
 
     fn skip_blobs(&mut self) {
@@ -458,6 +473,10 @@ where
 
     fn no_updates(&mut self) {
         self.inner.no_updates()
+    }
+
+    fn allow_updates_out_of_order(&mut self) {
+        self.inner.allow_updates_out_of_order()
     }
 
     fn set_skip_blobs(&mut self, skip_blobs: bool) {
@@ -1114,6 +1133,23 @@ mod tests {
     }
 
     #[test]
+    fn test_best_transactions_yields_updates_after_empty() {
+        let mut pool = PendingPool::new(MockOrdering::default());
+        let mut best = pool.best();
+        best.allow_updates_out_of_order();
+
+        assert!(best.next().is_none());
+
+        let mut f = MockTransactionFactory::default();
+        let tx = MockTransaction::eip1559().rng_hash();
+        let valid_tx = Arc::new(f.validated(tx));
+        let expected_hash = *valid_tx.hash();
+        pool.add_transaction(valid_tx, 0);
+
+        assert_eq!(*best.next().expect("new transaction should be yielded").hash(), expected_hash);
+    }
+
+    #[test]
     fn test_best_update_transaction_priority() {
         let mut pool = PendingPool::new(MockOrdering::default());
         let mut f = MockTransactionFactory::default();
@@ -1195,9 +1231,7 @@ mod tests {
         let mut included_txs = 0u64;
 
         while let Some(tx) = best.next() {
-            if let Some(blob_hashes) = tx.transaction.blob_versioned_hashes() {
-                let tx_blob_count = blob_hashes.len() as u64;
-
+            if let Some(tx_blob_count) = tx.transaction.blob_count() {
                 if block_blob_count + tx_blob_count > max_blob_count {
                     crate::traits::BestTransactions::mark_invalid(
                         &mut best,

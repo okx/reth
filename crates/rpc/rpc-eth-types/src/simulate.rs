@@ -12,9 +12,9 @@ use alloy_network::{NetworkTransactionBuilder, TransactionBuilder};
 use alloy_rpc_types_eth::{
     simulate::{SimBlock, SimCallResult, SimulateError, SimulatedBlock},
     state::StateOverride,
-    BlockOverrides, BlockTransactionsKind,
+    BlockId, BlockOverrides, BlockTransactionsKind,
 };
-use jsonrpsee_types::ErrorObject;
+use jsonrpsee_types::{error::INTERNAL_ERROR_CODE, ErrorObject};
 use reth_evm::{
     execute::{BlockBuilder, BlockBuilderOutcome, BlockExecutor},
     Evm, HaltReasonFor,
@@ -26,9 +26,9 @@ use reth_rpc_convert::{RpcBlock, RpcConvert, RpcTxReq};
 use reth_rpc_server_types::result::rpc_err;
 use reth_storage_api::{noop::NoopProvider, StateProvider};
 use revm::{
-    context::Block,
+    context::{Block, Cfg as _},
     context_interface::result::ExecutionResult,
-    primitives::{Address, Bytes, TxKind, U256},
+    primitives::{hardfork::SpecId, Address, Bytes, TxKind, U256},
     Database,
 };
 
@@ -60,6 +60,12 @@ pub enum EthSimulateError {
     /// Max gas limit for entire operation exceeded.
     #[error("Client adjustable limit reached")]
     GasLimitReached,
+    /// Base block for the simulation was not found.
+    #[error("block not found: {block}")]
+    BlockNotFound {
+        /// The block id that was requested.
+        block: BlockId,
+    },
     /// Block number in sequence did not increase.
     #[error("block numbers must be in order: {got} <= {parent}")]
     BlockNumberInvalid {
@@ -87,6 +93,9 @@ pub enum EthSimulateError {
     /// Transaction nonce is too high.
     #[error("nonce too high")]
     NonceTooHigh,
+    /// Transaction nonce cannot be incremented.
+    #[error("nonce has max value")]
+    NonceMaxValue,
     /// Transaction's baseFeePerGas is too low.
     #[error("max fee per gas less than block base fee")]
     BaseFeePerGasTooLow,
@@ -121,6 +130,7 @@ impl EthSimulateError {
         match self {
             Self::NonceTooLow { .. } => -38010,
             Self::NonceTooHigh => -38011,
+            Self::NonceMaxValue => INTERNAL_ERROR_CODE,
             Self::BaseFeePerGasTooLow => -38012,
             Self::IntrinsicGasTooLow => -38013,
             Self::InsufficientFunds { .. } => -38014,
@@ -131,7 +141,7 @@ impl EthSimulateError {
             Self::MaxInitCodeSizeExceeded => -38025,
             Self::TooManyBlocks | Self::GasLimitReached => -38026,
             Self::MovePrecompileToSelf(_) => -38022,
-            Self::NotAPrecompile(_) => -32000,
+            Self::BlockNotFound { .. } | Self::NotAPrecompile(_) => -32000,
         }
     }
 }
@@ -206,7 +216,13 @@ where
         if gap > 1 {
             for i in 1..gap {
                 let filler_number = prev_number + i;
-                let filler_time = prev_timestamp + timestamp_increment;
+                let filler_time =
+                    prev_timestamp.checked_add(timestamp_increment).ok_or_else(|| {
+                        EthApiError::other(EthSimulateError::BlockTimestampInvalid {
+                            got: prev_timestamp,
+                            parent: prev_timestamp,
+                        })
+                    })?;
                 out.push(SimBlock {
                     block_overrides: Some(BlockOverrides {
                         number: Some(U256::from(filler_number)),
@@ -231,7 +247,12 @@ where
             }
             t
         } else {
-            let t = prev_timestamp + timestamp_increment;
+            let t = prev_timestamp.checked_add(timestamp_increment).ok_or_else(|| {
+                EthApiError::other(EthSimulateError::BlockTimestampInvalid {
+                    got: prev_timestamp,
+                    parent: prev_timestamp,
+                })
+            })?;
             overrides.time = Some(t);
             t
         };
@@ -305,7 +326,11 @@ pub fn execute_transactions<S, T>(
     EthApiError,
 >
 where
-    S: BlockBuilder<Executor: BlockExecutor<Evm: Evm<DB: Database<Error: Into<EthApiError>>>>>,
+    S: BlockBuilder<
+        Executor: BlockExecutor<
+            Evm: Evm<DB: Database<Error: Into<EthApiError>>, Spec: Into<SpecId>>,
+        >,
+    >,
     T: RpcConvert<Primitives = S::Primitives>,
 {
     builder.apply_pre_execution_changes()?;
@@ -316,31 +341,26 @@ where
     let mut block_state_gas_used: u64 = 0;
     let block_gas_limit = builder.evm().block().gas_limit();
     let is_amsterdam = builder.evm().cfg_env().enable_amsterdam_eip8037;
-    let tx_gas_limit_cap = builder.evm().cfg_env().tx_gas_limit_cap.unwrap_or(u64::MAX);
+    let tx_gas_limit_cap = builder.evm().cfg_env().tx_gas_limit_cap();
     for mut call in calls {
         let block_gas_remaining = if is_amsterdam {
-            block_gas_limit
-                .saturating_sub(block_regular_gas_used)
-                .min(block_gas_limit.saturating_sub(block_state_gas_used))
+            let regular_available_gas = block_gas_limit.saturating_sub(block_regular_gas_used);
+            let state_available_gas = block_gas_limit.saturating_sub(block_state_gas_used);
+            // Gas above the tx gas cap goes to the state gas reservoir and only needs state gas.
+            if regular_available_gas >= tx_gas_limit_cap {
+                state_available_gas
+            } else {
+                regular_available_gas.min(state_available_gas)
+            }
         } else {
             block_gas_limit.saturating_sub(cumulative_tx_gas_used)
         };
         let mut default_gas_limit = block_gas_remaining;
 
-        if let Some(gas_limit) = call.as_ref().gas_limit() {
-            let exceeds_gas_limit = if is_amsterdam {
-                let regular_available_gas = block_gas_limit.saturating_sub(block_regular_gas_used);
-                let state_available_gas = block_gas_limit.saturating_sub(block_state_gas_used);
-                let regular_tx_gas_limit = gas_limit.min(tx_gas_limit_cap);
-
-                regular_tx_gas_limit > regular_available_gas || gas_limit > state_available_gas
-            } else {
-                gas_limit > block_gas_remaining
-            };
-
-            if exceeds_gas_limit {
-                return Err(EthApiError::other(EthSimulateError::BlockGasLimitExceeded))
-            }
+        if let Some(gas_limit) = call.as_ref().gas_limit() &&
+            gas_limit > block_gas_remaining
+        {
+            return Err(EthApiError::other(EthSimulateError::BlockGasLimitExceeded))
         }
 
         if let Some(remaining_call_gas_limit) = *remaining_call_gas_limit {
@@ -360,6 +380,7 @@ where
             default_gas_limit,
             builder.evm().block().basefee(),
             chain_id,
+            builder.evm().cfg_env().disable_nonce_check,
             builder.evm_mut().db_mut(),
             converter,
         )?;
@@ -406,6 +427,7 @@ pub fn resolve_transaction<DB: Database, Tx, T>(
     default_gas_limit: u64,
     block_base_fee_per_gas: u64,
     chain_id: u64,
+    disable_nonce_check: bool,
     db: &mut DB,
     converter: &T,
 ) -> Result<Recovered<Tx>, EthApiError>
@@ -424,10 +446,18 @@ where
         Address::ZERO
     };
 
+    let state_nonce = db.basic(from).map_err(Into::into)?.map(|acc| acc.nonce).unwrap_or_default();
     if tx.as_ref().nonce().is_none() {
-        tx.as_mut().set_nonce(
-            db.basic(from).map_err(Into::into)?.map(|acc| acc.nonce).unwrap_or_default(),
-        );
+        tx.as_mut().set_nonce(state_nonce);
+    }
+    // EIP-2681 applies in both modes. Check it here because revm checks the fee cap first.
+    if state_nonce == u64::MAX && (disable_nonce_check || tx.as_ref().nonce() == Some(u64::MAX)) {
+        return Err(EthApiError::other(EthSimulateError::NonceMaxValue))
+    }
+    // revm rejects a tx nonce of u64::MAX even with the nonce check disabled. The state nonce is
+    // below the limit here, so only the tx object changes.
+    if disable_nonce_check && tx.as_ref().nonce() == Some(u64::MAX) {
+        tx.as_mut().set_nonce(0);
     }
 
     if tx.as_ref().gas_limit().is_none() {
@@ -551,19 +581,21 @@ where
     let block = block.into_rpc_block(
         txs_kind,
         |tx, tx_info| converter.fill(tx, tx_info),
-        |header, size| converter.convert_header(header, size),
+        |header, block_size| converter.convert_header(header, Some(block_size)),
     )?;
     Ok(SimulatedBlock { inner: block, calls })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_precompile_overrides, sanitize_chain, EthSimulateError};
-    use crate::EthApiError;
+    use super::{
+        apply_precompile_overrides, sanitize_chain, EthSimulateError, INTERNAL_ERROR_CODE,
+    };
+    use crate::{error::ToRpcError, EthApiError};
     use alloy_chains::Chain;
     use alloy_consensus::Header;
     use alloy_evm::precompiles::PrecompilesMap;
-    use alloy_primitives::{address, U256};
+    use alloy_primitives::{address, Address, U256};
     use alloy_rpc_types_eth::{
         simulate::SimBlock,
         state::{AccountOverride, StateOverride},
@@ -571,6 +603,22 @@ mod tests {
     };
     use reth_primitives_traits::SealedHeader;
     use revm::precompile::Precompiles;
+
+    #[test]
+    fn nonce_max_value_error_uses_internal_error_code() {
+        let err = EthSimulateError::NonceMaxValue.to_rpc_error();
+
+        assert_eq!(err.code(), INTERNAL_ERROR_CODE);
+        assert_eq!(err.message(), "nonce has max value");
+    }
+
+    #[test]
+    fn block_not_found_error_uses_simulate_code() {
+        let err = EthSimulateError::BlockNotFound { block: 100000.into() }.to_rpc_error();
+
+        assert_eq!(err.code(), -32000);
+        assert_eq!(err.message(), "block not found: 0x186a0");
+    }
 
     fn parent_at(number: u64, timestamp: u64) -> SealedHeader<Header> {
         SealedHeader::seal_slow(Header { number, timestamp, ..Default::default() })
@@ -603,7 +651,7 @@ mod tests {
 
     #[test]
     fn precompile_self_move_errors_for_existing_precompile() {
-        let address = address!("0000000000000000000000000000000000000001");
+        let address = Address::with_last_byte(1);
         let mut state_overrides = StateOverride::default();
         state_overrides.insert(
             address,
@@ -618,7 +666,7 @@ mod tests {
 
     #[test]
     fn moved_precompile_is_callable() {
-        let source = address!("0000000000000000000000000000000000000001");
+        let source = Address::with_last_byte(1);
         let dest = address!("0000000000000000000000000000000000123456");
         let mut state_overrides = StateOverride::default();
         state_overrides.insert(
@@ -718,6 +766,46 @@ mod tests {
         let parent = parent_at(10, 100);
         let err = sanitize_chain(vec![block_with_number(10)], &parent, Chain::mainnet().id(), 256)
             .unwrap_err();
+        assert!(matches!(err, EthApiError::Other(_)));
+    }
+
+    #[test]
+    fn sanitize_chain_rejects_timestamp_overflow() {
+        // A block may set any timestamp above its parent's, including `u64::MAX`. The following
+        // block then defaults to `prev + increment`, which must not wrap.
+        let parent = parent_at(0, 0);
+        let blocks: Vec<SimBlock<TransactionRequest>> = vec![
+            SimBlock {
+                block_overrides: Some(BlockOverrides {
+                    time: Some(u64::MAX),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            SimBlock::default(),
+        ];
+
+        let err = sanitize_chain(blocks, &parent, Chain::mainnet().id(), 256).unwrap_err();
+        assert!(matches!(err, EthApiError::Other(_)));
+    }
+
+    #[test]
+    fn sanitize_chain_rejects_filler_timestamp_overflow() {
+        // Same, but the wrap would happen while generating filler blocks for a number gap.
+        let parent = parent_at(0, 0);
+        let blocks = vec![
+            SimBlock {
+                block_overrides: Some(BlockOverrides {
+                    number: Some(U256::ONE),
+                    time: Some(u64::MAX),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            block_with_number(4),
+        ];
+
+        let err = sanitize_chain(blocks, &parent, Chain::mainnet().id(), 256).unwrap_err();
         assert!(matches!(err, EthApiError::Other(_)));
     }
 

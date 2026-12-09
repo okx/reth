@@ -9,6 +9,30 @@ use reth_primitives_traits::transaction::error::InvalidTransactionError;
 /// Transaction pool result type.
 pub type PoolResult<T> = Result<T, PoolError>;
 
+/// Errors that can happen while recovering a raw transaction into a pool transaction.
+#[derive(Debug, thiserror::Error)]
+pub enum RawPoolTransactionError {
+    /// The raw transaction data is empty.
+    #[error("empty transaction data")]
+    EmptyRawTransactionData,
+    /// Decoding the signed transaction failed.
+    #[error("failed to decode signed transaction")]
+    FailedToDecodeSignedTransaction,
+    /// The transaction signature is invalid.
+    #[error("invalid transaction signature")]
+    InvalidTransactionSignature,
+    /// Any other error that occurred while recovering the raw pool transaction.
+    #[error(transparent)]
+    Other(#[from] Box<dyn core::error::Error + Send + Sync>),
+}
+
+impl RawPoolTransactionError {
+    /// Creates a new [`RawPoolTransactionError::Other`] variant.
+    pub fn other(error: impl Into<Box<dyn core::error::Error + Send + Sync>>) -> Self {
+        Self::Other(error.into())
+    }
+}
+
 /// A trait for additional errors that can be thrown by the transaction pool.
 ///
 /// For example during validation
@@ -479,7 +503,7 @@ impl InvalidPoolTransactionError {
     /// Returns true if the this type is a [`InvalidPoolTransactionError::Other`] of that error
     /// type. Returns false otherwise.
     pub fn is_other<T: core::error::Error + 'static>(&self) -> bool {
-        self.as_other().map(|err| err.as_any().is::<T>()).unwrap_or(false)
+        self.as_other().is_some_and(|err| err.as_any().is::<T>())
     }
 }
 
